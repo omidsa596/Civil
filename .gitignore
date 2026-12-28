@@ -1,0 +1,18 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Android & Keystore security (never commit signing keys!)
+*.jks
+*.keystore
+keystore.b64.txt
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+

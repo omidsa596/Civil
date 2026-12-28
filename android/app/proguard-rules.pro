@@ -1,0 +1,3 @@
+-keepattributes *Annotation*
+-keepclassmembers class com.omidsa596.civilledger.data.local.** { *; }
+-dontwarn okhttp3.**

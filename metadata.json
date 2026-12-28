@@ -1,0 +1,6 @@
+{
+  "name": "CivilLedger AI",
+  "description": "سیستم جامع حسابداری دوطرفه، مدیریت مالی، قراردادها، اکیپ‌ها و رسیدخوان هوشمند پیمانکاری اجرای سازه",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
