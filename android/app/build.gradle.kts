@@ -15,6 +15,16 @@ val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
     file(releaseKeystorePath).exists()
 
+val geminiApiKey: String = (System.getenv("GEMINI_API_KEY") ?: "")
+    .trim()
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+val defaultAiServerUrl: String = (System.getenv("CIVILLEDGER_AI_SERVER_URL") ?: "")
+    .trim()
+    .trimEnd('/')
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+
 android {
     namespace = "com.omidsa596.civilledger"
     compileSdk = 35
@@ -23,8 +33,12 @@ android {
         applicationId = "com.omidsa596.civilledger"
         minSdk = 29 // Android 10 minimum (mandatory requirement)
         targetSdk = 35
-        versionCode = 3
-        versionName = System.getenv("CIVILLEDGER_VERSION_NAME") ?: "1.2.0"
+        versionCode = 4
+        versionName = System.getenv("CIVILLEDGER_VERSION_NAME") ?: "1.3.0"
+
+        // Injected securely at build time (e.g., from GitHub Actions Secrets). Never hardcoded in source control.
+        buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")
+        buildConfigField("String", "DEFAULT_AI_SERVER_URL", "\"$defaultAiServerUrl\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

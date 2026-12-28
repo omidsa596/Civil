@@ -150,6 +150,10 @@ fun ReceiptScannerScreen(
     var isRecordingAudio by remember { mutableStateOf(false) }
     var transcribingAudio by remember { mutableStateOf(false) }
 
+    val aiReady = AiReceiptClient.isAiConfigured(serverUrl)
+    val aiLabel = AiReceiptClient.activeModeLabel(serverUrl)
+    var autoAnalyze by remember { mutableStateOf(true) }
+
     // Draft review state
     var activeDraft by remember { mutableStateOf<SmartReceiptDraft?>(null) }
     var revAmountText by remember { mutableStateOf("") }
@@ -163,6 +167,12 @@ fun ReceiptScannerScreen(
     var revCrewId by remember { mutableStateOf("") }
     var revSourceBank by remember { mutableStateOf("نامشخص") }
     var revDestBank by remember { mutableStateOf("نامشخص") }
+    var revSourceCard by remember { mutableStateOf("نامشخص") }
+    var revDestCard by remember { mutableStateOf("نامشخص") }
+    var revSourceHolder by remember { mutableStateOf("نامشخص") }
+    var revDestHolder by remember { mutableStateOf("نامشخص") }
+    var revIban by remember { mutableStateOf("نامشخص") }
+    var revBankStatus by remember { mutableStateOf("نامشخص") }
     var revTrackNum by remember { mutableStateOf("نامشخص") }
     var revRefNum by remember { mutableStateOf("نامشخص") }
     var revTxNum by remember { mutableStateOf("نامشخص") }
@@ -201,6 +211,12 @@ fun ReceiptScannerScreen(
         revDestBankId = banks.getOrNull(1)?.id ?: ""
         revSourceBank = d.sourceBankName
         revDestBank = d.destBankName
+        revSourceCard = d.sourceCardNumber
+        revDestCard = d.destCardNumber
+        revSourceHolder = d.sourceHolderName
+        revDestHolder = d.destHolderName
+        revIban = d.iban
+        revBankStatus = d.bankStatus
         revTrackNum = d.trackingNumber
         revRefNum = d.referenceNumber
         revTxNum = d.transactionNumber
@@ -221,6 +237,48 @@ fun ReceiptScannerScreen(
         }
     }
 
+    fun runSmartAnalysis(overrideImageFile: File? = selectedImageFile, overrideTranscript: String = voiceTranscript) {
+        if (overrideImageFile == null && userNote.isBlank() && overrideTranscript.isBlank()) {
+            onNotify("تصویر رسید یا توضیح متنی/صوتی را وارد کنید.")
+            return
+        }
+        analyzing = true
+        statusError = null
+        scope.launch {
+            try {
+                val draft = if (aiReady) {
+                    try {
+                        val imgUrl = overrideImageFile?.let { file ->
+                            withContext(Dispatchers.IO) { ReceiptStorage.fileToCompressedDataUrl(file, maxDim = 1400, quality = 84) }
+                        }
+                        AiReceiptClient.scanReceipt(
+                            baseUrl = serverUrl,
+                            imageDataUrl = imgUrl,
+                            userNote = userNote.trim(),
+                            voiceTranscript = overrideTranscript.trim(),
+                            projects = projects,
+                            crews = crews,
+                            partners = partners
+                        )
+                    } catch (aiErr: Exception) {
+                        statusError = "خطا در تحلیل آنلاین Gemini: ${aiErr.message ?: "نامشخص"}. تحلیل آفلاین جایگزین انجام شد."
+                        SmartReceiptParser.parseOffline(userNote, overrideTranscript, projects, crews, partners)
+                    }
+                } else {
+                    statusError = "کلید GEMINI_API_KEY هنگام ساخت APK تنظیم نشده است؛ فعلاً تحلیل آفلاین انجام شد."
+                    SmartReceiptParser.parseOffline(userNote, overrideTranscript, projects, crews, partners)
+                }
+                applyDraft(draft)
+                onNotify(
+                    if (draft.source == "GEMINI") "تحلیل هوشمند Gemini انجام شد. اطلاعات جایگذاری شدند!"
+                    else "تحلیل آفلاین انجام شد. لطفاً فیلدها را بررسی و تأیید کنید."
+                )
+            } finally {
+                analyzing = false
+            }
+        }
+    }
+
     // 1. Gallery picker
     val galleryLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -233,7 +291,12 @@ fun ReceiptScannerScreen(
                     selectedImageFile = file
                     selectedImageHash = hash
                     statusError = null
-                    onNotify("تصویر رسید بارگذاری شد.")
+                    if (autoAnalyze && aiReady) {
+                        onNotify("تصویر بارگذاری شد؛ در حال تحلیل هوشمند با Gemini...")
+                        runSmartAnalysis(overrideImageFile = file)
+                    } else {
+                        onNotify("تصویر رسید بارگذاری شد.")
+                    }
                 } catch (ex: Exception) {
                     onNotify("خطا در بارگذاری تصویر: ${ex.message ?: "نامشخص"}")
                 }
@@ -252,7 +315,12 @@ fun ReceiptScannerScreen(
                 selectedImageFile = file
                 selectedImageHash = hash
                 statusError = null
-                onNotify("عکس رسید با دوربین ثبت شد.")
+                if (autoAnalyze && aiReady) {
+                    onNotify("عکس رسید ثبت شد؛ در حال تحلیل هوشمند با Gemini...")
+                    runSmartAnalysis(overrideImageFile = file)
+                } else {
+                    onNotify("عکس رسید با دوربین ثبت شد.")
+                }
             }
         }
     }
@@ -359,66 +427,33 @@ fun ReceiptScannerScreen(
         } catch (_: Exception) {
         }
         if (file == null || !file.exists()) return
-        if (serverUrl.isBlank()) {
-            onNotify("فایل صوتی ضبط شد. برای رونویسی ابری، آدرس سرور AI را در تنظیمات وارد کنید.")
+        if (!aiReady) {
+            onNotify("برای رونویسی صوتی هوشمند، کلید GEMINI_API_KEY باید در GitHub Secrets تنظیم شود.")
             return
         }
         scope.launch {
             transcribingAudio = true
+            statusError = null
             try {
                 val dataUrl = withContext(Dispatchers.IO) { ReceiptStorage.audioFileToDataUrl(file) }
                 val text = AiReceiptClient.transcribeAudio(serverUrl, dataUrl)
                 if (text.isNotBlank()) {
-                    voiceTranscript = if (voiceTranscript.isBlank()) text else "$voiceTranscript $text"
-                    onNotify("فایل صوتی با Gemini رونویسی شد.")
+                    val nextTranscript = if (voiceTranscript.isBlank()) text else "$voiceTranscript $text"
+                    voiceTranscript = nextTranscript
+                    if (autoAnalyze) {
+                        onNotify("صدا با Gemini رونویسی شد؛ در حال پر کردن هوشمند سند...")
+                        runSmartAnalysis(overrideTranscript = nextTranscript)
+                    } else {
+                        onNotify("فایل صوتی با Gemini رونویسی شد.")
+                    }
                 } else {
-                    onNotify("متنی از صدا استخراج نشد.")
+                    onNotify("متنی از صدا استخراج نشد؛ دوباره واضح‌تر صحبت کنید.")
                 }
             } catch (ex: Exception) {
+                statusError = "خطا در رونویسی صوتی Gemini: ${ex.message ?: "نامشخص"}"
                 onNotify("خطا در رونویسی صدا: ${ex.message ?: "نامشخص"}")
             } finally {
                 transcribingAudio = false
-            }
-        }
-    }
-
-    fun runSmartAnalysis() {
-        if (selectedImageFile == null && userNote.isBlank() && voiceTranscript.isBlank()) {
-            onNotify("تصویر رسید یا توضیح متنی/صوتی را وارد کنید.")
-            return
-        }
-        analyzing = true
-        statusError = null
-        scope.launch {
-            try {
-                val draft = if (serverUrl.isNotBlank()) {
-                    try {
-                        val imgUrl = selectedImageFile?.let { file ->
-                            withContext(Dispatchers.IO) { ReceiptStorage.fileToCompressedDataUrl(file) }
-                        }
-                        AiReceiptClient.scanReceipt(
-                            baseUrl = serverUrl,
-                            imageDataUrl = imgUrl,
-                            userNote = userNote.trim(),
-                            voiceTranscript = voiceTranscript.trim(),
-                            projects = projects,
-                            crews = crews,
-                            partners = partners
-                        )
-                    } catch (aiErr: Exception) {
-                        statusError = "اتصال به سرور AI برقرار نشد (${aiErr.message}). تحلیل آفلاین جایگزین انجام شد."
-                        SmartReceiptParser.parseOffline(userNote, voiceTranscript, projects, crews, partners)
-                    }
-                } else {
-                    SmartReceiptParser.parseOffline(userNote, voiceTranscript, projects, crews, partners)
-                }
-                applyDraft(draft)
-                onNotify(
-                    if (draft.source == "GEMINI") "تحلیل هوشمند Gemini انجام شد. لطفاً بازبینی و تأیید کنید."
-                    else "تحلیل هوشمند آفلاین انجام شد. لطفاً فیلدها را بررسی و تأیید کنید."
-                )
-            } finally {
-                analyzing = false
             }
         }
     }
@@ -473,16 +508,16 @@ fun ReceiptScannerScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("اسکن هوشمند رسید و نوت صوتی", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                             Text(
-                                if (serverUrl.isNotBlank()) "متصل به سرور Gemini AI برای خواندن تصویر رسید"
-                                else "حالت آفلاین فعال · برای OCR تصویری، سرور AI را در تنظیمات وصل کنید",
+                                if (aiReady) "تحلیل خودکار عکس رسید و صدای فارسی با هوش مصنوعی Gemini فعال است"
+                                else "برای فعال‌سازی Gemini مستقیم، کلید GEMINI_API_KEY را در GitHub Secrets اضافه کنید",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         StatusBadge(
-                            text = if (serverUrl.isNotBlank()) "Gemini آنلاین" else "آفلاین",
-                            isPositive = serverUrl.isNotBlank(),
-                            isNeutral = serverUrl.isBlank()
+                            text = aiLabel,
+                            isPositive = aiReady,
+                            isNeutral = !aiReady
                         )
                     }
 
@@ -516,40 +551,44 @@ fun ReceiptScannerScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        Button(
+                            onClick = {
+                                if (isRecordingAudio) {
+                                    stopAndTranscribeAudio()
+                                } else {
+                                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                    if (granted) startAudioRecording() else audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            },
+                            enabled = !transcribingAudio,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isRecordingAudio) BrandCrimson else MaterialTheme.colorScheme.secondary
+                            )
+                        ) {
+                            if (transcribingAudio) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                                Spacer(Modifier.width(6.dp))
+                                Text("رونویسی...")
+                            } else {
+                                Icon(
+                                    if (isRecordingAudio) Icons.Default.Stop else Icons.Default.GraphicEq,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (isRecordingAudio) "توقف و تحلیل" else "ضبط صوت (Gemini)")
+                            }
+                        }
                         OutlinedButton(
                             onClick = ::launchPersianVoiceInput,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp)
                         ) {
                             Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                            Spacer(Modifier.width(6.dp))
-                            Text("توضیح صوتی فارسی")
-                        }
-                        if (serverUrl.isNotBlank()) {
-                            OutlinedButton(
-                                onClick = {
-                                    if (isRecordingAudio) {
-                                        stopAndTranscribeAudio()
-                                    } else {
-                                        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                        if (granted) startAudioRecording() else audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                    }
-                                },
-                                shape = RoundedCornerShape(12.dp),
-                                colors = if (isRecordingAudio) ButtonDefaults.outlinedButtonColors(contentColor = BrandCrimson) else ButtonDefaults.outlinedButtonColors()
-                            ) {
-                                if (transcribingAudio) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                } else {
-                                    Icon(
-                                        if (isRecordingAudio) Icons.Default.Stop else Icons.Default.GraphicEq,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                                Spacer(Modifier.width(4.dp))
-                                Text(if (isRecordingAudio) "توقف" else "ضبط ابری")
-                            }
+                            Spacer(Modifier.width(4.dp))
+                            Text("گفتار گوشی")
                         }
                     }
 
@@ -614,7 +653,7 @@ fun ReceiptScannerScreen(
                     }
 
                     Button(
-                        onClick = ::runSmartAnalysis,
+                        onClick = { runSmartAnalysis() },
                         enabled = !analyzing,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp)
@@ -622,17 +661,29 @@ fun ReceiptScannerScreen(
                         if (analyzing) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
                             Spacer(Modifier.width(8.dp))
-                            Text("در حال تحلیل هوشمند...")
+                            Text("در حال تحلیل هوشمند با Gemini...")
                         } else {
                             Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("تحلیل هوشمند رسید و پیش‌نویس سند", fontWeight = FontWeight.Bold)
+                            Text(
+                                if (aiReady) "تحلیل هوشمند با Gemini و جایگذاری سند" else "تحلیل متن / رسید (آفلاین)",
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     }
 
-                    if (serverUrl.isBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Start
+                    ) {
+                        Checkbox(checked = autoAnalyze, onCheckedChange = { autoAnalyze = it })
+                        Text("تحلیل خودکار بلافاصله بعد از عکس یا ضبط صدا", style = MaterialTheme.typography.labelSmall)
+                    }
+
+                    if (!aiReady) {
                         TextButton(onClick = onOpenSettings, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                            Text("اتصال سرور Gemini AI برای خواندن خودکار تصویر رسید", style = MaterialTheme.typography.labelSmall)
+                            Text("وضعیت اتصال هوش مصنوعی در تنظیمات", style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }
@@ -811,12 +862,52 @@ fun ReceiptScannerScreen(
                                 modifier = Modifier.weight(1f)
                             )
                             OutlinedTextField(
+                                value = revDepositNum,
+                                onValueChange = { revDepositNum = it },
+                                label = { Text("شماره سپرده") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
                                 value = revSourceBank,
                                 onValueChange = { revSourceBank = it },
                                 label = { Text("بانک مبدأ") },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
+                            OutlinedTextField(
+                                value = revDestBank,
+                                onValueChange = { revDestBank = it },
+                                label = { Text("بانک مقصد") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        val extractedExtra = listOfNotNull(
+                            revSourceHolder.takeUnless { it.isBlank() || it == "نامشخص" }?.let { "دارنده مبدأ: $it" },
+                            revDestHolder.takeUnless { it.isBlank() || it == "نامشخص" }?.let { "دارنده مقصد: $it" },
+                            revSourceCard.takeUnless { it.isBlank() || it == "نامشخص" }?.let { "کارت مبدأ: $it" },
+                            revDestCard.takeUnless { it.isBlank() || it == "نامشخص" }?.let { "کارت مقصد: $it" },
+                            revIban.takeUnless { it.isBlank() || it == "نامشخص" }?.let { "شبا: $it" },
+                            revBankStatus.takeUnless { it.isBlank() || it == "نامشخص" }?.let { "وضعیت تراکنش: $it" }
+                        )
+                        if (extractedExtra.isNotEmpty()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text("جزئیات استخراج‌شده از رسید بانکی:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                    extractedExtra.forEach { info ->
+                                        Text("• $info", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
                         }
 
                         // Multi-item split rows

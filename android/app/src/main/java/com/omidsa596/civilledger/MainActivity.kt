@@ -1875,7 +1875,7 @@ private fun SettingsAboutTab(
                     )
                     Text("CivilLedger AI", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        "نسخه ۱.۲.۰ · حسابداری دوطرفه و رسیدخوان هوشمند پیمانکاری",
+                        "نسخه ۱.۳.۰ · حسابداری دوطرفه و رسیدخوان هوشمند پیمانکاری",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1896,18 +1896,51 @@ private fun SettingsAboutTab(
             }
         }
 
-        item { SectionHeader("سرویس هوش مصنوعی (رسیدخوان تصویری)") }
+        item { SectionHeader("وضعیت هوش مصنوعی Gemini") }
         item {
+            val aiReady = AiReceiptClient.isAiConfigured(serverUrl)
+            val modeLabel = AiReceiptClient.activeModeLabel(serverUrl)
             Card(
                 shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("موتور تحلیل رسید و صوت", fontWeight = FontWeight.SemiBold)
+                        StatusBadge(
+                            text = modeLabel,
+                            isPositive = aiReady,
+                            isNeutral = !aiReady
+                        )
+                    }
                     Text(
-                        "برای اسکن خودکار تصویر رسیدها با Gemini و رونویسی صوتی ابری، آدرس سرور وب‌اپلیکیشن خود را وارد کنید (هیچ کلید API داخل APK ذخیره نمی‌شود). بدون آدرس سرور نیز تحلیل هوشمند آفلاین فارسی و تبدیل گفتار به متن گوشی فعال است.",
+                        when {
+                            AiReceiptClient.hasDirectKey() ->
+                                "هوش مصنوعی Gemini به‌صورت مستقیم روی این نسخه فعال است و بدون هیچ تنظیمی کار می‌کند."
+                            serverUrl.isNotBlank() ->
+                                "متصل به سرور هوش مصنوعی سفارشی شما."
+                            else ->
+                                "کلید GEMINI_API_KEY در زمان ساخت APK روی گیت‌هاب تنظیم نشده است. آن را در Settings → Secrets مخزن گیت‌هاب با نام GEMINI_API_KEY اضافه کنید و یک بیلد جدید بگیرید."
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Button(
+                        onClick = { onTestServerUrl(serverDraft) },
+                        enabled = aiReady || serverDraft.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.CloudDone, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("تست زنده اتصال Gemini")
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Text("تنظیم پیشرفته سرور واسط (اختیاری)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     OutlinedTextField(
                         value = serverDraft,
                         onValueChange = { serverDraft = it },
@@ -1915,24 +1948,12 @@ private fun SettingsAboutTab(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { onSaveServerUrl(serverDraft) },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text("ذخیره آدرس")
-                        }
-                        OutlinedButton(
-                            onClick = { onTestServerUrl(serverDraft) },
-                            enabled = serverDraft.isNotBlank(),
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Icon(Icons.Default.CloudDone, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("تست اتصال")
-                        }
+                    OutlinedButton(
+                        onClick = { onSaveServerUrl(serverDraft) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("ذخیره / پاک کردن آدرس سرور")
                     }
                 }
             }
