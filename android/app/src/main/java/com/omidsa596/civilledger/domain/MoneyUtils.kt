@@ -23,6 +23,43 @@ object MoneyUtils {
         return "$sign${toPersianDigits(grouped)} $unit"
     }
 
+    fun formatPlainNumber(amountRial: Long, showToman: Boolean = true): String {
+        val abs = if (amountRial < 0) -amountRial else amountRial
+        val display = if (showToman) rialToTomanTrunc(abs) else abs
+        val grouped = display.toString().reversed().chunked(3).joinToString("٬").reversed()
+        val sign = if (amountRial < 0) "−" else ""
+        return "$sign${toPersianDigits(grouped)}"
+    }
+
+    fun toEnglishDigits(text: String): String {
+        return buildString(text.length) {
+            for (ch in text) {
+                when (ch) {
+                    in '۰'..'۹' -> append(('0' + (ch - '۰')))
+                    in '٠'..'٩' -> append(('0' + (ch - '٠')))
+                    else -> append(ch)
+                }
+            }
+        }
+    }
+
+    fun parseInputToRial(raw: String, inputIsToman: Boolean = true): Long? {
+        val cleaned = toEnglishDigits(raw)
+            .replace(",", "")
+            .replace("٬", "")
+            .replace("_", "")
+            .replace(" ", "")
+            .trim()
+        if (cleaned.isEmpty()) return null
+        val parsed = cleaned.toLongOrNull() ?: return null
+        if (parsed < 0L) return null
+        return try {
+            if (inputIsToman) tomanToRialExact(parsed) else parsed
+        } catch (_: ArithmeticException) {
+            null
+        }
+    }
+
     fun toPersianDigits(text: String): String {
         val persian = charArrayOf('۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹')
         return buildString(text.length) {
@@ -34,7 +71,7 @@ object MoneyUtils {
 
     fun maskCard(card: String?): String {
         if (card.isNullOrBlank()) return "نامشخص"
-        val clean = card.filter { it.isDigit() }
+        val clean = toEnglishDigits(card).filter { it.isDigit() }
         if (clean.length < 10) return toPersianDigits(clean)
         return toPersianDigits("${clean.take(4)}-****-****-${clean.takeLast(4)}")
     }

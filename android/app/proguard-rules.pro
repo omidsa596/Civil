@@ -1,3 +1,4 @@
 -keepattributes *Annotation*
 -keepclassmembers class com.omidsa596.civilledger.data.local.** { *; }
+-keepclassmembers class com.omidsa596.civilledger.domain.** { *; }
 -dontwarn okhttp3.**

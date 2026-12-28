@@ -1,6 +1,7 @@
 package com.omidsa596.civilledger.domain
 
 import java.util.Calendar
+import java.util.Locale
 
 /**
  * Exact Gregorian <-> Jalali (Solar Hijri) converter for Android 10+ (API 29+).
@@ -30,6 +31,6 @@ object JalaliCalendar {
             cal.get(Calendar.MONTH) + 1,
             cal.get(Calendar.DAY_OF_MONTH)
         )
-        return "%04d/%02d/%02d".format(jy, jm, jd)
+        return String.format(Locale.US, "%04d/%02d/%02d", jy, jm, jd)
     }
 }
