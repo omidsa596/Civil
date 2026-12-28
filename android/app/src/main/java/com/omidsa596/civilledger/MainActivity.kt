@@ -5,7 +5,6 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,25 +22,31 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apartment
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Paid
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Savings
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material3.AlertDialog
@@ -91,10 +96,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.omidsa596.civilledger.data.AiReceiptClient
 import com.omidsa596.civilledger.data.DemoDataSeeder
+import com.omidsa596.civilledger.data.ReceiptStorage
 import com.omidsa596.civilledger.data.local.AuditLogEntity
 import com.omidsa596.civilledger.data.local.BankAccountEntity
 import com.omidsa596.civilledger.data.local.CivilLedgerDatabase
@@ -103,6 +112,7 @@ import com.omidsa596.civilledger.data.local.JournalEntryEntity
 import com.omidsa596.civilledger.data.local.JournalLineEntity
 import com.omidsa596.civilledger.data.local.PartnerEntity
 import com.omidsa596.civilledger.data.local.ProjectEntity
+import com.omidsa596.civilledger.data.local.ReceiptEntity
 import com.omidsa596.civilledger.domain.AccountCategory
 import com.omidsa596.civilledger.domain.AccountCodes
 import com.omidsa596.civilledger.domain.AccountingEngine
@@ -125,12 +135,16 @@ import com.omidsa596.civilledger.ui.dialogs.AuditLogDialog
 import com.omidsa596.civilledger.ui.dialogs.EntryDetailDialog
 import com.omidsa596.civilledger.ui.dialogs.QuickTransactionDialog
 import com.omidsa596.civilledger.ui.dialogs.TxMode
+import com.omidsa596.civilledger.ui.screens.ReceiptScannerScreen
+import com.omidsa596.civilledger.ui.screens.ReportsScreen
 import com.omidsa596.civilledger.ui.theme.BrandAmber
 import com.omidsa596.civilledger.ui.theme.BrandCrimson
 import com.omidsa596.civilledger.ui.theme.BrandEmerald
 import com.omidsa596.civilledger.ui.theme.BrandNavy
 import com.omidsa596.civilledger.ui.theme.CivilLedgerTheme
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -143,22 +157,109 @@ class MainActivity : ComponentActivity() {
             val prefs = remember { getSharedPreferences("civilledger_prefs", Context.MODE_PRIVATE) }
             var darkMode by remember { mutableStateOf(prefs.getBoolean("dark_mode", false)) }
             var showToman by remember { mutableStateOf(prefs.getBoolean("show_toman", true)) }
+            var serverUrl by remember { mutableStateOf(prefs.getString("ai_server_url", "") ?: "") }
+            var pinHash by remember { mutableStateOf(prefs.getString("pin_hash", "") ?: "") }
+            var unlocked by remember { mutableStateOf(pinHash.isEmpty()) }
 
             CivilLedgerTheme(darkTheme = darkMode) {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                    CivilLedgerApp(
-                        darkMode = darkMode,
-                        showToman = showToman,
-                        onToggleDarkMode = { next ->
-                            darkMode = next
-                            prefs.edit().putBoolean("dark_mode", next).apply()
-                        },
-                        onToggleUnit = {
-                            val next = !showToman
-                            showToman = next
-                            prefs.edit().putBoolean("show_toman", next).apply()
-                        }
+                    if (pinHash.isNotEmpty() && !unlocked) {
+                        PinLockScreen(
+                            expectedHash = pinHash,
+                            onUnlocked = { unlocked = true }
+                        )
+                    } else {
+                        CivilLedgerApp(
+                            darkMode = darkMode,
+                            showToman = showToman,
+                            serverUrl = serverUrl,
+                            pinEnabled = pinHash.isNotEmpty(),
+                            onToggleDarkMode = { next ->
+                                darkMode = next
+                                prefs.edit().putBoolean("dark_mode", next).apply()
+                            },
+                            onToggleUnit = {
+                                val next = !showToman
+                                showToman = next
+                                prefs.edit().putBoolean("show_toman", next).apply()
+                            },
+                            onSaveServerUrl = { url ->
+                                serverUrl = url.trim().trimEnd('/')
+                                prefs.edit().putString("ai_server_url", serverUrl).apply()
+                            },
+                            onSetPin = { newPin ->
+                                val h = if (newPin.isNullOrBlank()) "" else ReceiptStorage.sha256Hex(newPin.toByteArray(Charsets.UTF_8))
+                                pinHash = h
+                                prefs.edit().putString("pin_hash", h).apply()
+                                unlocked = true
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PinLockScreen(
+    expectedHash: String,
+    onUnlocked: () -> Unit
+) {
+    var input by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+
+    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(24.dp),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.brand_icon),
+                        contentDescription = "CivilLedger AI",
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(16.dp))
                     )
+                    Text("CivilLedger AI", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Text("برای دسترسی به اطلاعات مالی رمز عبور را وارد کنید.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { input = MoneyUtils.toEnglishDigits(it); error = "" },
+                        label = { Text("رمز ورود") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (error.isNotEmpty()) {
+                        Text(error, color = BrandCrimson, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Button(
+                        onClick = {
+                            val h = ReceiptStorage.sha256Hex(input.toByteArray(Charsets.UTF_8))
+                            if (h == expectedHash) {
+                                onUnlocked()
+                            } else {
+                                error = "رمز عبور نادرست است."
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("ورود به برنامه", fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
@@ -182,8 +283,12 @@ private fun nextEntryNumber(existing: List<JournalEntryEntity>): String {
 private fun CivilLedgerApp(
     darkMode: Boolean,
     showToman: Boolean,
+    serverUrl: String,
+    pinEnabled: Boolean,
     onToggleDarkMode: (Boolean) -> Unit,
-    onToggleUnit: () -> Unit
+    onToggleUnit: () -> Unit,
+    onSaveServerUrl: (String) -> Unit,
+    onSetPin: (String?) -> Unit
 ) {
     val context = LocalContext.current
     val db = remember { CivilLedgerDatabase.getInstance(context) }
@@ -197,6 +302,7 @@ private fun CivilLedgerApp(
     val crews by dao.observeCrews().collectAsState(initial = emptyList())
     val entries by dao.observeJournalEntries().collectAsState(initial = emptyList())
     val allLines by dao.observeAllJournalLines().collectAsState(initial = emptyList())
+    val receipts by dao.observeReceipts().collectAsState(initial = emptyList())
     val auditLogs by dao.observeAuditLogs().collectAsState(initial = emptyList())
 
     // Derived real-time double-entry totals
@@ -220,9 +326,11 @@ private fun CivilLedgerApp(
     }
     val netProfit = revenueTotal - expenseTotal
 
-    // UI state
+    // Navigation state:
+    // 0 = Dashboard, 1 = Projects, 2 = Smart Receipt Scanner (center!), 3 = Journal, 4 = More (Manage/Reports/Settings)
     var selectedTab by remember { mutableIntStateOf(0) }
-    var manageSubTab by remember { mutableIntStateOf(0) }
+    var moreSubTab by remember { mutableIntStateOf(0) } // 0 = Reports, 1 = Manage, 2 = Settings & About
+    var manageSubTab by remember { mutableIntStateOf(0) } // 0 = Crews, 1 = Banks, 2 = Partners
     var menuExpanded by remember { mutableStateOf(false) }
 
     var showQuickActionMenu by remember { mutableStateOf(false) }
@@ -269,6 +377,91 @@ private fun CivilLedgerApp(
             } catch (ex: Exception) {
                 notify("خطا در بارگذاری نمونه: ${ex.message ?: "نامشخص"}")
             }
+        }
+    }
+
+    fun exportFullBackupJson() {
+        try {
+            val root = JSONObject().apply {
+                put("app", "CivilLedger AI")
+                put("developer", "Omidsa596")
+                put("exportedAt", nowIso())
+                put("projects", JSONArray().apply {
+                    projects.forEach { p ->
+                        put(JSONObject().apply {
+                            put("id", p.id); put("code", p.code); put("name", p.name)
+                            put("employerName", p.employerName); put("location", p.location)
+                            put("contractAmountRial", p.contractAmountRial)
+                            put("retentionPercentBasisPoints", p.retentionPercentBasisPoints)
+                            put("status", p.status)
+                        })
+                    }
+                })
+                put("crews", JSONArray().apply {
+                    crews.forEach { c ->
+                        put(JSONObject().apply {
+                            put("id", c.id); put("name", c.name); put("leaderName", c.leaderName)
+                            put("projectId", c.projectId); put("contractAmountRial", c.contractAmountRial)
+                        })
+                    }
+                })
+                put("banks", JSONArray().apply {
+                    banks.forEach { b ->
+                        put(JSONObject().apply {
+                            put("id", b.id); put("bankName", b.bankName); put("ownerName", b.ownerName)
+                            put("accountNumber", b.accountNumber)
+                        })
+                    }
+                })
+                put("partners", JSONArray().apply {
+                    partners.forEach { p ->
+                        put(JSONObject().apply {
+                            put("id", p.id); put("name", p.name); put("role", p.role)
+                            put("ownershipShareBasisPoints", p.ownershipShareBasisPoints)
+                        })
+                    }
+                })
+                put("journalEntries", JSONArray().apply {
+                    entries.forEach { je ->
+                        put(JSONObject().apply {
+                            put("id", je.id); put("entryNumber", je.entryNumber)
+                            put("dateJalali", je.dateJalali); put("kind", je.kind)
+                            put("description", je.description); put("totalDebitRial", je.totalDebitRial)
+                            put("status", je.status)
+                        })
+                    }
+                })
+                put("journalLines", JSONArray().apply {
+                    allLines.forEach { jl ->
+                        put(JSONObject().apply {
+                            put("id", jl.id); put("journalEntryId", jl.journalEntryId)
+                            put("accountCode", jl.accountCode); put("debitRial", jl.debitRial)
+                            put("creditRial", jl.creditRial); put("projectId", jl.projectId)
+                            put("crewId", jl.crewId); put("partnerId", jl.partnerId)
+                            put("bankAccountId", jl.bankAccountId); put("description", jl.description)
+                        })
+                    }
+                })
+                put("receipts", JSONArray().apply {
+                    receipts.forEach { r ->
+                        put(JSONObject().apply {
+                            put("id", r.id); put("dateJalali", r.dateJalali)
+                            put("amountRial", r.amountRial); put("trackingNumber", r.trackingNumber)
+                            put("referenceNumber", r.referenceNumber); put("transactionNumber", r.transactionNumber)
+                            put("userNote", r.userNote); put("voiceTranscript", r.voiceTranscript)
+                        })
+                    }
+                })
+            }
+            ReceiptStorage.shareTextFile(
+                context = context,
+                fileName = "CivilLedger_Backup_${JalaliCalendar.todayJalali().replace('/', '-')}.json",
+                content = root.toString(2),
+                mimeType = "application/json",
+                title = "پشتیبان کامل CivilLedger AI"
+            )
+        } catch (ex: Exception) {
+            notify("خطا در تهیه پشتیبان: ${ex.message ?: "نامشخص"}")
         }
     }
 
@@ -367,9 +560,13 @@ private fun CivilLedgerApp(
                                     text = when (selectedTab) {
                                         0 -> "داشبورد مالی"
                                         1 -> "مدیریت پروژه‌ها"
-                                        2 -> "دفتر اسناد دوطرفه"
-                                        3 -> "اکیپ، بانک و گزارش"
-                                        else -> "تنظیمات و درباره"
+                                        2 -> "رسیدخوان و نوت صوتی"
+                                        3 -> "دفتر اسناد دوطرفه"
+                                        else -> when (moreSubTab) {
+                                            0 -> "گزارش‌ها و خروجی اکسل"
+                                            1 -> "اکیپ، بانک و شرکا"
+                                            else -> "تنظیمات و درباره"
+                                        }
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -378,19 +575,24 @@ private fun CivilLedgerApp(
                         }
                     },
                     actions = {
+                        IconButton(onClick = { selectedTab = 2 }) {
+                            Icon(
+                                Icons.Default.CameraAlt,
+                                contentDescription = "رسیدخوان هوشمند",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.primaryContainer,
-                            modifier = Modifier
-                                .padding(end = 2.dp)
-                                .clickable { onToggleUnit() }
+                            modifier = Modifier.clickable { onToggleUnit() }
                         ) {
                             Text(
                                 text = if (showToman) "تومان" else "ریال",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
                             )
                         }
                         Box {
@@ -402,20 +604,24 @@ private fun CivilLedgerApp(
                                 onDismissRequest = { menuExpanded = false }
                             ) {
                                 DropdownMenuItem(
+                                    text = { Text("رسیدخوان و نوت صوتی") },
+                                    leadingIcon = { Icon(Icons.Default.CameraAlt, contentDescription = null) },
+                                    onClick = { menuExpanded = false; selectedTab = 2 }
+                                )
+                                DropdownMenuItem(
                                     text = { Text("ثبت سند مالی جدید") },
                                     leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
-                                    onClick = {
-                                        menuExpanded = false
-                                        showQuickActionMenu = true
-                                    }
+                                    onClick = { menuExpanded = false; showQuickActionMenu = true }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("گزارش‌ها و خروجی اکسل") },
+                                    leadingIcon = { Icon(Icons.Default.TrendingUp, contentDescription = null) },
+                                    onClick = { menuExpanded = false; selectedTab = 4; moreSubTab = 0 }
                                 )
                                 DropdownMenuItem(
                                     text = { Text("بارگذاری داده‌های نمونه") },
                                     leadingIcon = { Icon(Icons.Default.Storage, contentDescription = null) },
-                                    onClick = {
-                                        menuExpanded = false
-                                        loadDemoData()
-                                    }
+                                    onClick = { menuExpanded = false; loadDemoData() }
                                 )
                                 DropdownMenuItem(
                                     text = { Text(if (darkMode) "حالت روشن" else "حالت شب") },
@@ -425,27 +631,18 @@ private fun CivilLedgerApp(
                                             contentDescription = null
                                         )
                                     },
-                                    onClick = {
-                                        menuExpanded = false
-                                        onToggleDarkMode(!darkMode)
-                                    }
+                                    onClick = { menuExpanded = false; onToggleDarkMode(!darkMode) }
                                 )
                                 DropdownMenuItem(
                                     text = { Text("ردپای تغییرات (Audit)") },
                                     leadingIcon = { Icon(Icons.Default.History, contentDescription = null) },
-                                    onClick = {
-                                        menuExpanded = false
-                                        showAuditLogs = true
-                                    }
+                                    onClick = { menuExpanded = false; showAuditLogs = true }
                                 )
                                 HorizontalDivider()
                                 DropdownMenuItem(
                                     text = { Text("درباره (Omidsa596)") },
                                     leadingIcon = { Icon(Icons.Default.Person, contentDescription = null) },
-                                    onClick = {
-                                        menuExpanded = false
-                                        selectedTab = 4
-                                    }
+                                    onClick = { menuExpanded = false; selectedTab = 4; moreSubTab = 2 }
                                 )
                             }
                         }
@@ -455,7 +652,7 @@ private fun CivilLedgerApp(
             }
         },
         floatingActionButton = {
-            if (selectedTab != 4) {
+            if (selectedTab != 2 && selectedTab != 4) {
                 FloatingActionButton(
                     onClick = { showQuickActionMenu = true },
                     containerColor = MaterialTheme.colorScheme.primary,
@@ -466,9 +663,7 @@ private fun CivilLedgerApp(
             }
         },
         bottomBar = {
-            NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surface
-            ) {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
@@ -484,20 +679,20 @@ private fun CivilLedgerApp(
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.ReceiptLong, contentDescription = null) },
-                    label = { Text("اسناد", maxLines = 1) }
+                    icon = { Icon(Icons.Default.CameraAlt, contentDescription = null) },
+                    label = { Text("رسیدخوان", maxLines = 1) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
-                    icon = { Icon(Icons.Default.Groups, contentDescription = null) },
-                    label = { Text("مدیریت", maxLines = 1) }
+                    icon = { Icon(Icons.Default.ReceiptLong, contentDescription = null) },
+                    label = { Text("اسناد", maxLines = 1) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 4,
                     onClick = { selectedTab = 4 },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                    label = { Text("تنظیمات", maxLines = 1) }
+                    icon = { Icon(Icons.Default.Menu, contentDescription = null) },
+                    label = { Text("بیشتر", maxLines = 1) }
                 )
             }
         }
@@ -521,9 +716,10 @@ private fun CivilLedgerApp(
                     showToman = showToman,
                     onToggleUnit = onToggleUnit,
                     onOpenQuickMenu = { showQuickActionMenu = true },
+                    onOpenScanner = { selectedTab = 2 },
                     onQuickAction = ::handleQuickAction,
                     onLoadDemo = ::loadDemoData,
-                    onSeeAllEntries = { selectedTab = 2 },
+                    onSeeAllEntries = { selectedTab = 3 },
                     onOpenEntry = { je ->
                         scope.launch {
                             val lines = dao.getLinesForEntry(je.id)
@@ -548,7 +744,76 @@ private fun CivilLedgerApp(
                     }
                 )
 
-                2 -> JournalTab(
+                2 -> ReceiptScannerScreen(
+                    projects = projects,
+                    banks = banks,
+                    crews = crews,
+                    partners = partners,
+                    receipts = receipts,
+                    showToman = showToman,
+                    serverUrl = serverUrl,
+                    onNotify = ::notify,
+                    onOpenSettings = {
+                        selectedTab = 4
+                        moreSubTab = 2
+                    },
+                    onPostReceipt = { recEntity, kind, dateJalali, description, projectId, drafts ->
+                        scope.launch {
+                            try {
+                                val totals = AccountingEngine.validateBalanced(drafts)
+                                val jeId = UUID.randomUUID().toString()
+                                val number = nextEntryNumber(entries)
+                                val entry = JournalEntryEntity(
+                                    id = jeId,
+                                    entryNumber = number,
+                                    dateJalali = dateJalali,
+                                    kind = kind,
+                                    description = description,
+                                    projectId = projectId,
+                                    stageId = null,
+                                    receiptId = recEntity.id,
+                                    totalDebitRial = totals.totalDebitRial,
+                                    totalCreditRial = totals.totalCreditRial,
+                                    status = "POSTED",
+                                    reversalOfId = null,
+                                    reversedById = null,
+                                    createdAtIso = nowIso()
+                                )
+                                val lines = drafts.map {
+                                    JournalLineEntity(
+                                        id = UUID.randomUUID().toString(),
+                                        journalEntryId = jeId,
+                                        accountCode = it.accountCode,
+                                        debitRial = it.debitRial,
+                                        creditRial = it.creditRial,
+                                        projectId = it.projectId ?: projectId,
+                                        stageId = it.stageId,
+                                        partnerId = it.partnerId,
+                                        crewId = it.crewId,
+                                        workerId = null,
+                                        bankAccountId = it.bankAccountId,
+                                        description = it.description.ifBlank { description }
+                                    )
+                                }
+                                val linkedRec = recEntity.copy(journalEntryId = jeId)
+                                val audit = AuditLogEntity(
+                                    id = UUID.randomUUID().toString(),
+                                    timestampIso = nowIso(),
+                                    action = "POST_RECEIPT",
+                                    entityType = "RECEIPT",
+                                    entityId = linkedRec.id,
+                                    summary = "ثبت رسید و سند $number · $description"
+                                )
+                                dao.postReceiptWithEntry(linkedRec, entry, lines, audit)
+                                notify("رسید و سند تراز $number با موفقیت ثبت و بایگانی شد.")
+                            } catch (ex: Exception) {
+                                notify("خطا در ثبت رسید: ${ex.message ?: "نامشخص"}")
+                            }
+                        }
+                    }
+                )
+
+                3 -> JournalTab(
                     entries = entries,
                     showToman = showToman,
                     onAddEntry = { showQuickActionMenu = true },
@@ -561,40 +826,77 @@ private fun CivilLedgerApp(
                     }
                 )
 
-                3 -> ManageTab(
-                    subTab = manageSubTab,
-                    onSubTabChange = { manageSubTab = it },
-                    crews = crews,
-                    projects = projects,
-                    banks = banks,
-                    partners = partners,
-                    allLines = allLines,
-                    netDebitByAccount = netDebitByAccount,
-                    showToman = showToman,
-                    onAddCrew = { showAddCrew = true },
-                    onDeleteCrew = { crewId ->
-                        scope.launch {
-                            dao.deleteCrew(crewId)
-                            notify("اکیپ حذف شد.")
-                        }
-                    },
-                    onAddBank = { showAddBank = true },
-                    onAddPartner = { showAddPartner = true }
-                )
+                4 -> Column(modifier = Modifier.fillMaxSize()) {
+                    TabRow(selectedTabIndex = moreSubTab) {
+                        Tab(selected = moreSubTab == 0, onClick = { moreSubTab = 0 }, text = { Text("گزارش‌ها") })
+                        Tab(selected = moreSubTab == 1, onClick = { moreSubTab = 1 }, text = { Text("مدیریت") })
+                        Tab(selected = moreSubTab == 2, onClick = { moreSubTab = 2 }, text = { Text("تنظیمات") })
+                    }
+                    when (moreSubTab) {
+                        0 -> ReportsScreen(
+                            projects = projects,
+                            crews = crews,
+                            partners = partners,
+                            entries = entries,
+                            allLines = allLines,
+                            receipts = receipts,
+                            showToman = showToman,
+                            onNotify = ::notify
+                        )
 
-                4 -> SettingsAboutTab(
-                    showToman = showToman,
-                    darkMode = darkMode,
-                    projectsCount = projects.size,
-                    entriesCount = entries.size,
-                    banksCount = banks.size,
-                    crewsCount = crews.size,
-                    onToggleUnit = onToggleUnit,
-                    onToggleDarkMode = onToggleDarkMode,
-                    onLoadDemo = ::loadDemoData,
-                    onOpenAuditLogs = { showAuditLogs = true },
-                    onRequestReset = { showConfirmReset = true }
-                )
+                        1 -> ManageTab(
+                            subTab = manageSubTab,
+                            onSubTabChange = { manageSubTab = it },
+                            crews = crews,
+                            projects = projects,
+                            banks = banks,
+                            partners = partners,
+                            allLines = allLines,
+                            showToman = showToman,
+                            onAddCrew = { showAddCrew = true },
+                            onDeleteCrew = { crewId ->
+                                scope.launch {
+                                    dao.deleteCrew(crewId)
+                                    notify("اکیپ حذف شد.")
+                                }
+                            },
+                            onAddBank = { showAddBank = true },
+                            onAddPartner = { showAddPartner = true }
+                        )
+
+                        else -> SettingsAboutTab(
+                            showToman = showToman,
+                            darkMode = darkMode,
+                            serverUrl = serverUrl,
+                            pinEnabled = pinEnabled,
+                            projectsCount = projects.size,
+                            entriesCount = entries.size,
+                            banksCount = banks.size,
+                            crewsCount = crews.size,
+                            receiptsCount = receipts.size,
+                            onToggleUnit = onToggleUnit,
+                            onToggleDarkMode = onToggleDarkMode,
+                            onSaveServerUrl = { url ->
+                                onSaveServerUrl(url)
+                                notify(if (url.isBlank()) "سرور AI غیرفعال شد (حالت آفلاین فعال است)." else "آدرس سرور AI ذخیره شد.")
+                            },
+                            onTestServerUrl = { url ->
+                                scope.launch {
+                                    val (ok, msg) = AiReceiptClient.checkHealth(url)
+                                    notify(if (ok) "✓ $msg" else "✗ $msg")
+                                }
+                            },
+                            onSetPin = { newPin ->
+                                onSetPin(newPin)
+                                notify(if (newPin.isNullOrBlank()) "قفل رمز برنامه غیرفعال شد." else "قفل رمز برنامه فعال شد.")
+                            },
+                            onExportBackup = ::exportFullBackupJson,
+                            onLoadDemo = ::loadDemoData,
+                            onOpenAuditLogs = { showAuditLogs = true },
+                            onRequestReset = { showConfirmReset = true }
+                        )
+                    }
+                }
             }
         }
     }
@@ -841,7 +1143,7 @@ private fun CivilLedgerApp(
         AlertDialog(
             onDismissRequest = { showConfirmReset = false },
             title = { Text("پاک‌سازی کامل اطلاعات", fontWeight = FontWeight.Bold) },
-            text = { Text("آیا مطمئن هستید؟ تمامی پروژه‌ها، اسناد، بانک‌ها و اکیپ‌های ذخیره‌شده روی این گوشی حذف می‌شوند و این عمل قابل بازگشت نیست.") },
+            text = { Text("آیا مطمئن هستید؟ تمامی پروژه‌ها، اسناد، رسیدها، بانک‌ها و اکیپ‌های ذخیره‌شده روی این گوشی حذف می‌شوند و این عمل قابل بازگشت نیست.") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -877,6 +1179,7 @@ private fun DashboardTab(
     showToman: Boolean,
     onToggleUnit: () -> Unit,
     onOpenQuickMenu: () -> Unit,
+    onOpenScanner: () -> Unit,
     onQuickAction: (QuickActionType) -> Unit,
     onLoadDemo: () -> Unit,
     onSeeAllEntries: () -> Unit,
@@ -918,6 +1221,12 @@ private fun DashboardTab(
 
         item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    QuickPillButton("اسکن رسید / صدا", Icons.Default.CameraAlt, highlighted = true) { onOpenScanner() }
+                }
+                item {
+                    QuickPillButton("نوت صوتی", Icons.Default.Mic) { onOpenScanner() }
+                }
                 item {
                     QuickPillButton("ثبت هزینه", Icons.Default.Paid) { onQuickAction(QuickActionType.EXPENSE) }
                 }
@@ -985,11 +1294,11 @@ private fun DashboardTab(
                 EmptyStateCard(
                     icon = Icons.Default.Storage,
                     title = "شروع سریع کار با برنامه",
-                    description = "می‌توانید همین الان اولین پروژه و سند خود را ثبت کنید یا با یک کلیک داده‌های نمونه واقعی پیمانکاری را برای آزمایش بارگذاری کنید.",
+                    description = "از تب «رسیدخوان» می‌توانید عکس رسید بگیرید یا با صدا توضیح دهید، یا با یک کلیک داده‌های نمونه واقعی پیمانکاری را برای آزمایش بارگذاری کنید.",
                     primaryLabel = "بارگذاری داده‌های نمونه (تست)",
                     onPrimaryClick = onLoadDemo,
-                    secondaryLabel = "ثبت دستی اولین پروژه",
-                    onSecondaryClick = { onQuickAction(QuickActionType.NEW_PROJECT) }
+                    secondaryLabel = "باز کردن رسیدخوان هوشمند",
+                    onSecondaryClick = onOpenScanner
                 )
             }
         } else {
@@ -1015,11 +1324,12 @@ private fun DashboardTab(
 private fun QuickPillButton(
     label: String,
     icon: ImageVector,
+    highlighted: Boolean = false,
     onClick: () -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surface,
+        color = if (highlighted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
         tonalElevation = 1.dp,
         modifier = Modifier.clickable { onClick() }
     ) {
@@ -1350,7 +1660,6 @@ private fun ManageTab(
     banks: List<BankAccountEntity>,
     partners: List<PartnerEntity>,
     allLines: List<JournalLineEntity>,
-    netDebitByAccount: Map<String, Long>,
     showToman: Boolean,
     onAddCrew: () -> Unit,
     onDeleteCrew: (String) -> Unit,
@@ -1362,7 +1671,6 @@ private fun ManageTab(
             Tab(selected = subTab == 0, onClick = { onSubTabChange(0) }, text = { Text("اکیپ‌ها") })
             Tab(selected = subTab == 1, onClick = { onSubTabChange(1) }, text = { Text("بانک‌ها") })
             Tab(selected = subTab == 2, onClick = { onSubTabChange(2) }, text = { Text("شرکا") })
-            Tab(selected = subTab == 3, onClick = { onSubTabChange(3) }, text = { Text("تراز") })
         }
 
         LazyColumn(
@@ -1372,9 +1680,7 @@ private fun ManageTab(
         ) {
             when (subTab) {
                 0 -> {
-                    item {
-                        SectionHeader("اکیپ‌های اجرایی", "+ افزودن", onAddCrew)
-                    }
+                    item { SectionHeader("اکیپ‌های اجرایی", "+ افزودن", onAddCrew) }
                     if (crews.isEmpty()) {
                         item {
                             EmptyStateCard(
@@ -1427,9 +1733,7 @@ private fun ManageTab(
                 }
 
                 1 -> {
-                    item {
-                        SectionHeader("حساب‌های بانکی", "+ افزودن", onAddBank)
-                    }
+                    item { SectionHeader("حساب‌های بانکی", "+ افزودن", onAddBank) }
                     if (banks.isEmpty()) {
                         item {
                             EmptyStateCard(
@@ -1473,10 +1777,8 @@ private fun ManageTab(
                     }
                 }
 
-                2 -> {
-                    item {
-                        SectionHeader("شرکای پیمانکاری", "+ افزودن", onAddPartner)
-                    }
+                else -> {
+                    item { SectionHeader("شرکای پیمانکاری", "+ افزودن", onAddPartner) }
                     if (partners.isEmpty()) {
                         item {
                             EmptyStateCard(
@@ -1516,70 +1818,6 @@ private fun ManageTab(
                         }
                     }
                 }
-
-                3 -> {
-                    val totalDr = allLines.sumOf { it.debitRial }
-                    val totalCr = allLines.sumOf { it.creditRial }
-                    val isBalanced = totalDr == totalCr
-                    item {
-                        Card(
-                            shape = RoundedCornerShape(16.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = if (isBalanced) BrandEmerald.copy(alpha = 0.12f) else BrandCrimson.copy(alpha = 0.12f)
-                            )
-                        ) {
-                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    if (isBalanced) "تراز آزمایشی کاملاً متوازن است" else "هشدار: عدم تراز شناسایی شد!",
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isBalanced) BrandEmerald else BrandCrimson
-                                )
-                                Text(
-                                    "جمع بدهکار: ${MoneyUtils.formatRial(totalDr, showToman)} · جمع بستانکار: ${MoneyUtils.formatRial(totalCr, showToman)}",
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            }
-                        }
-                    }
-                    val activeAccounts = ChartOfAccounts.all.filter { (netDebitByAccount[it.code] ?: 0L) != 0L }
-                    if (activeAccounts.isEmpty()) {
-                        item {
-                            Text(
-                                "پس از ثبت اسناد حسابداری، مانده زنده تمام سرفصل‌ها اینجا نمایش داده می‌شود.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(vertical = 12.dp)
-                            )
-                        }
-                    } else {
-                        items(activeAccounts, key = { it.code }) { acc ->
-                            val net = netDebitByAccount[acc.code] ?: 0L
-                            val displayAmt = if (acc.category.normalDebit) net else -net
-                            Card(
-                                shape = RoundedCornerShape(12.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(14.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("${acc.code} · ${acc.titleFa}", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
-                                        Text(acc.category.titleFa, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                    Text(
-                                        MoneyUtils.formatRial(displayAmt, showToman),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
     }
@@ -1589,16 +1827,27 @@ private fun ManageTab(
 private fun SettingsAboutTab(
     showToman: Boolean,
     darkMode: Boolean,
+    serverUrl: String,
+    pinEnabled: Boolean,
     projectsCount: Int,
     entriesCount: Int,
     banksCount: Int,
     crewsCount: Int,
+    receiptsCount: Int,
     onToggleUnit: () -> Unit,
     onToggleDarkMode: (Boolean) -> Unit,
+    onSaveServerUrl: (String) -> Unit,
+    onTestServerUrl: (String) -> Unit,
+    onSetPin: (String?) -> Unit,
+    onExportBackup: () -> Unit,
     onLoadDemo: () -> Unit,
     onOpenAuditLogs: () -> Unit,
     onRequestReset: () -> Unit
 ) {
+    var serverDraft by remember(serverUrl) { mutableStateOf(serverUrl) }
+    var showPinDialog by remember { mutableStateOf(false) }
+    var newPinText by remember { mutableStateOf("") }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 36.dp),
@@ -1615,18 +1864,18 @@ private fun SettingsAboutTab(
                         .fillMaxWidth()
                         .padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.brand_icon),
                         contentDescription = "CivilLedger AI Logo",
                         modifier = Modifier
-                            .size(76.dp)
+                            .size(72.dp)
                             .clip(RoundedCornerShape(18.dp))
                     )
                     Text("CivilLedger AI", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        "حسابداری دوطرفه و مدیریت مالی پیمانکاری اجرای سازه (آفلاین)",
+                        "نسخه ۱.۲.۰ · حسابداری دوطرفه و رسیدخوان هوشمند پیمانکاری",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1639,28 +1888,57 @@ private fun SettingsAboutTab(
                         Text("توسعه‌دهنده (Developer)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("Omidsa596", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("پایگاه داده محلی", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("Room SQLite · عدد صحیح ریال (Long)", style = MaterialTheme.typography.labelSmall)
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("حداقل اندروید", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("Android 10 (API 29+)", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
         }
 
+        item { SectionHeader("سرویس هوش مصنوعی (رسیدخوان تصویری)") }
         item {
-            SectionHeader("تنظیمات نمایش")
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "برای اسکن خودکار تصویر رسیدها با Gemini و رونویسی صوتی ابری، آدرس سرور وب‌اپلیکیشن خود را وارد کنید (هیچ کلید API داخل APK ذخیره نمی‌شود). بدون آدرس سرور نیز تحلیل هوشمند آفلاین فارسی و تبدیل گفتار به متن گوشی فعال است.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = serverDraft,
+                        onValueChange = { serverDraft = it },
+                        label = { Text("آدرس سرور (https://...)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onSaveServerUrl(serverDraft) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("ذخیره آدرس")
+                        }
+                        OutlinedButton(
+                            onClick = { onTestServerUrl(serverDraft) },
+                            enabled = serverDraft.isNotBlank(),
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.CloudDone, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("تست اتصال")
+                        }
+                    }
+                }
+            }
         }
 
+        item { SectionHeader("تنظیمات نمایش و امنیت") }
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -1690,14 +1968,27 @@ private fun SettingsAboutTab(
                         }
                         Switch(checked = darkMode, onCheckedChange = onToggleDarkMode)
                     }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("قفل رمز عبور (PIN)", fontWeight = FontWeight.SemiBold)
+                            Text(if (pinEnabled) "فعال است (رمزگذاری SHA-256)" else "غیرفعال", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        OutlinedButton(onClick = { showPinDialog = true }) {
+                            Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (pinEnabled) "تغییر/حذف" else "تنظیم")
+                        }
+                    }
                 }
             }
         }
 
-        item {
-            SectionHeader("ابزارهای داده و گزارش")
-        }
-
+        item { SectionHeader("پشتیبان‌گیری و ابزارها") }
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -1705,11 +1996,16 @@ private fun SettingsAboutTab(
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "آمار فعلی: ${MoneyUtils.toPersianDigits(projectsCount.toString())} پروژه · ${MoneyUtils.toPersianDigits(entriesCount.toString())} سند · ${MoneyUtils.toPersianDigits(banksCount.toString())} بانک · ${MoneyUtils.toPersianDigits(crewsCount.toString())} اکیپ",
+                        "آمار: ${MoneyUtils.toPersianDigits(projectsCount.toString())} پروژه · ${MoneyUtils.toPersianDigits(entriesCount.toString())} سند · ${MoneyUtils.toPersianDigits(receiptsCount.toString())} رسید · ${MoneyUtils.toPersianDigits(banksCount.toString())} بانک · ${MoneyUtils.toPersianDigits(crewsCount.toString())} اکیپ",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Button(onClick = onLoadDemo, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                    Button(onClick = onExportBackup, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                        Icon(Icons.Default.Download, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("خروجی پشتیبان کامل (JSON)")
+                    }
+                    OutlinedButton(onClick = onLoadDemo, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
                         Icon(Icons.Default.Storage, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
                         Text("بارگذاری داده‌های نمونه پیمانکاری")
@@ -1732,5 +2028,42 @@ private fun SettingsAboutTab(
                 }
             }
         }
+    }
+
+    if (showPinDialog) {
+        AlertDialog(
+            onDismissRequest = { showPinDialog = false },
+            title = { Text("تنظیم قفل رمز ورود", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("رمز عددی حداقل ۴ رقمی وارد کنید (خالی بگذارید تا قفل غیرفعال شود).", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = newPinText,
+                        onValueChange = { newPinText = MoneyUtils.toEnglishDigits(it).filter { ch -> ch.isDigit() } },
+                        label = { Text("رمز جدید") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (newPinText.isEmpty() || newPinText.length >= 4) {
+                            onSetPin(newPinText.ifEmpty { null })
+                            newPinText = ""
+                            showPinDialog = false
+                        }
+                    }
+                ) {
+                    Text("ذخیره")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPinDialog = false }) { Text("انصراف") }
+            }
+        )
     }
 }

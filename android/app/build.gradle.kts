@@ -23,8 +23,8 @@ android {
         applicationId = "com.omidsa596.civilledger"
         minSdk = 29 // Android 10 minimum (mandatory requirement)
         targetSdk = 35
-        versionCode = 2
-        versionName = System.getenv("CIVILLEDGER_VERSION_NAME") ?: "1.1.0"
+        versionCode = 3
+        versionName = System.getenv("CIVILLEDGER_VERSION_NAME") ?: "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

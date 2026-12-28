@@ -89,6 +89,13 @@ interface LedgerDao {
     @Query("SELECT * FROM audit_logs ORDER BY timestampIso DESC LIMIT 200")
     fun observeAuditLogs(): Flow<List<AuditLogEntity>>
 
+    // Receipts Archive
+    @Query("SELECT * FROM receipts ORDER BY dateJalali DESC, id DESC")
+    fun observeReceipts(): Flow<List<ReceiptEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertReceipt(receipt: ReceiptEntity)
+
     // Aggregate Balances
     @Query("SELECT COALESCE(SUM(debitRial), 0) - COALESCE(SUM(creditRial), 0) FROM journal_lines WHERE accountCode = :code")
     fun observeAccountNetDebit(code: String): Flow<Long>
@@ -104,6 +111,22 @@ interface LedgerDao {
         require(drSum > 0L && drSum == crSum) { "سند تراز نیست." }
         insertJournalEntry(entry)
         insertJournalLines(lines)
+        insertAuditLog(audit)
+    }
+
+    @Transaction
+    suspend fun postReceiptWithEntry(
+        receipt: ReceiptEntity,
+        entry: JournalEntryEntity,
+        lines: List<JournalLineEntity>,
+        audit: AuditLogEntity
+    ) {
+        val drSum = lines.sumOf { it.debitRial }
+        val crSum = lines.sumOf { it.creditRial }
+        require(drSum > 0L && drSum == crSum) { "سند تراز نیست." }
+        insertJournalEntry(entry)
+        insertJournalLines(lines)
+        insertReceipt(receipt)
         insertAuditLog(audit)
     }
 
