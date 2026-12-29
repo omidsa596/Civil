@@ -37,8 +37,8 @@ android {
         applicationId = "com.omidsa596.civilledger"
         minSdk = 29 // Android 10 minimum (mandatory requirement)
         targetSdk = 35
-        versionCode = 7
-        versionName = System.getenv("CIVILLEDGER_VERSION_NAME") ?: "1.4.0"
+        versionCode = 8
+        versionName = System.getenv("CIVILLEDGER_VERSION_NAME") ?: "1.5.0"
 
         // Injected securely at build time (e.g., from GitHub Actions Secrets). Never hardcoded in source control.
         buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")

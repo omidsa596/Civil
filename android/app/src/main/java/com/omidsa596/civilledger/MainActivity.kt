@@ -1882,7 +1882,7 @@ private fun SettingsAboutTab(
                     )
                     Text("CivilLedger AI", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        "نسخه ۱.۴.۰ · حسابداری دوطرفه و رسیدخوان هوشمند پیمانکاری",
+                        "نسخه ۱.۵.۰ · حسابداری دوطرفه و رسیدخوان هوشمند پیمانکاری",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

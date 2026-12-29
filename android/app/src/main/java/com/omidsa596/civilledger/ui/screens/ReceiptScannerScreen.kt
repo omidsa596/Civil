@@ -2,9 +2,12 @@ package com.omidsa596.civilledger.ui.screens
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaRecorder
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.speech.RecognizerIntent
@@ -107,6 +110,17 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
+private fun isNetworkAvailable(context: Context): Boolean {
+    return try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    } catch (_: Exception) {
+        true
+    }
+}
+
 private data class ReceiptSplitRow(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "",
@@ -143,6 +157,7 @@ fun ReceiptScannerScreen(
     var userNote by remember { mutableStateOf("") }
     var voiceTranscript by remember { mutableStateOf("") }
     var analyzing by remember { mutableStateOf(false) }
+    var analyzingOffline by remember { mutableStateOf(false) }
     var statusError by remember { mutableStateOf<String?>(null) }
 
     // Audio clip recording (when cloud AI transcription server is set)
@@ -238,16 +253,47 @@ fun ReceiptScannerScreen(
         }
     }
 
-    fun runSmartAnalysis(overrideImageFile: File? = selectedImageFile, overrideTranscript: String = voiceTranscript) {
+    fun runSmartAnalysis(
+        overrideImageFile: File? = selectedImageFile,
+        overrideTranscript: String = voiceTranscript,
+        forceOffline: Boolean = false
+    ) {
         if (overrideImageFile == null && userNote.isBlank() && overrideTranscript.isBlank()) {
             onNotify("تصویر رسید یا توضیح متنی/صوتی را وارد کنید.")
             return
         }
+        val onlineAvailable = !forceOffline && aiReady && isNetworkAvailable(context)
         analyzing = true
+        analyzingOffline = !onlineAvailable
         statusError = null
         scope.launch {
             try {
-                val draft = if (aiReady) {
+                suspend fun runOfflineFallback(reasonPrefix: String?): SmartReceiptDraft {
+                    val ocr = overrideImageFile?.let { f -> OfflineOcrHelper.recognizeTextFromFile(context, f) }
+                    val ocrText = ocr?.text.orEmpty()
+                    val ocrErr = ocr?.error
+                    statusError = buildString {
+                        if (!reasonPrefix.isNullOrBlank()) append(reasonPrefix)
+                        if (overrideImageFile != null && ocrText.isBlank()) {
+                            if (isNotEmpty()) append(" ")
+                            append(
+                                if (!ocrErr.isNullOrBlank()) "خطای OCR آفلاین: $ocrErr"
+                                else "OCR آفلاین متن یا عدد انگلیسی قابل خواندنی در این تصویر پیدا نکرد."
+                            )
+                        }
+                    }.ifBlank { null }
+                    return SmartReceiptParser.parseOffline(
+                        userNote = userNote,
+                        voiceTranscript = overrideTranscript,
+                        projects = projects,
+                        crews = crews,
+                        partners = partners,
+                        ocrImageText = ocrText,
+                        ocrError = ocrErr
+                    )
+                }
+
+                val draft = if (onlineAvailable) {
                     try {
                         val imgUrl = overrideImageFile?.let { file ->
                             withContext(Dispatchers.IO) { ReceiptStorage.fileToCompressedDataUrl(file, maxDim = 1920, quality = 88) }
@@ -262,22 +308,26 @@ fun ReceiptScannerScreen(
                             partners = partners
                         )
                     } catch (aiErr: Exception) {
-                        val ocrText = overrideImageFile?.let { f -> OfflineOcrHelper.recognizeTextFromFile(f) }.orEmpty()
-                        statusError = "خطا در تحلیل آنلاین Gemini: ${aiErr.message ?: "نامشخص"}. تحلیل آفلاین با OCR گوشی انجام شد."
-                        SmartReceiptParser.parseOffline(userNote, overrideTranscript, projects, crews, partners, ocrImageText = ocrText)
+                        analyzingOffline = true
+                        runOfflineFallback("خطا در تحلیل آنلاین Gemini: ${aiErr.message ?: "نامشخص"}. تحلیل آفلاین با OCR گوشی انجام شد.")
                     }
                 } else {
-                    val ocrText = overrideImageFile?.let { f -> OfflineOcrHelper.recognizeTextFromFile(f) }.orEmpty()
-                    statusError = "کلید GEMINI_API_KEY در این بیلد تنظیم نشده است؛ تحلیل آفلاین با OCR گوشی انجام شد."
-                    SmartReceiptParser.parseOffline(userNote, overrideTranscript, projects, crews, partners, ocrImageText = ocrText)
+                    val reason = when {
+                        forceOffline -> "تحلیل آفلاین مستقیم با OCR گوشی انجام شد (بدون مصرف اینترنت)."
+                        !aiReady -> "کلید GEMINI_API_KEY در این بیلد تنظیم نشده است؛ تحلیل آفلاین با OCR گوشی انجام شد."
+                        else -> "اتصال اینترنت برقرار نیست؛ تحلیل آفلاین سریع با OCR گوشی انجام شد."
+                    }
+                    runOfflineFallback(reason)
                 }
                 applyDraft(draft)
                 onNotify(
                     if (draft.source == "GEMINI") "تحلیل هوشمند Gemini انجام شد. اطلاعات جایگذاری شدند!"
-                    else "تحلیل آفلاین انجام شد. لطفاً فیلدها را بررسی و تأیید کنید."
+                    else if (draft.rawOcrText.isNotBlank()) "تحلیل آفلاین با OCR گوشی انجام شد. لطفاً فیلدها را بررسی کنید."
+                    else "تحلیل آفلاین انجام شد؛ لطفاً فیلدها یا متن خام OCR را بررسی کنید."
                 )
             } finally {
                 analyzing = false
+                analyzingOffline = false
             }
         }
     }
@@ -294,8 +344,12 @@ fun ReceiptScannerScreen(
                     selectedImageFile = file
                     selectedImageHash = hash
                     statusError = null
-                    if (autoAnalyze && aiReady) {
-                        onNotify("تصویر بارگذاری شد؛ در حال تحلیل هوشمند با Gemini...")
+                    if (autoAnalyze) {
+                        val useOnline = aiReady && isNetworkAvailable(context)
+                        onNotify(
+                            if (useOnline) "تصویر بارگذاری شد؛ در حال تحلیل هوشمند با Gemini..."
+                            else "تصویر بارگذاری شد؛ در حال تحلیل آفلاین با OCR گوشی..."
+                        )
                         runSmartAnalysis(overrideImageFile = file)
                     } else {
                         onNotify("تصویر رسید بارگذاری شد.")
@@ -318,8 +372,12 @@ fun ReceiptScannerScreen(
                 selectedImageFile = file
                 selectedImageHash = hash
                 statusError = null
-                if (autoAnalyze && aiReady) {
-                    onNotify("عکس رسید ثبت شد؛ در حال تحلیل هوشمند با Gemini...")
+                if (autoAnalyze) {
+                    val useOnline = aiReady && isNetworkAvailable(context)
+                    onNotify(
+                        if (useOnline) "عکس رسید ثبت شد؛ در حال تحلیل هوشمند با Gemini..."
+                        else "عکس رسید ثبت شد؛ در حال تحلیل آفلاین با OCR گوشی..."
+                    )
                     runSmartAnalysis(overrideImageFile = file)
                 } else {
                     onNotify("عکس رسید با دوربین ثبت شد.")
@@ -656,7 +714,7 @@ fun ReceiptScannerScreen(
                     }
 
                     Button(
-                        onClick = { runSmartAnalysis() },
+                        onClick = { runSmartAnalysis(forceOffline = false) },
                         enabled = !analyzing,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp)
@@ -664,7 +722,10 @@ fun ReceiptScannerScreen(
                         if (analyzing) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
                             Spacer(Modifier.width(8.dp))
-                            Text("در حال تحلیل هوشمند با Gemini...")
+                            Text(
+                                if (analyzingOffline) "در حال تحلیل آفلاین با OCR گوشی..."
+                                else "در حال تحلیل هوشمند با Gemini..."
+                            )
                         } else {
                             Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
@@ -672,6 +733,19 @@ fun ReceiptScannerScreen(
                                 if (aiReady) "تحلیل هوشمند با Gemini و جایگذاری سند" else "تحلیل متن / رسید (آفلاین)",
                                 fontWeight = FontWeight.Bold
                             )
+                        }
+                    }
+
+                    if (aiReady) {
+                        OutlinedButton(
+                            onClick = { runSmartAnalysis(forceOffline = true) },
+                            enabled = !analyzing,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("تحلیل آفلاین مستقیم با OCR گوشی (بدون اینترنت)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
 
@@ -730,6 +804,27 @@ fun ReceiptScannerScreen(
                                     draft.warnings.forEach { w ->
                                         Text("• $w", style = MaterialTheme.typography.labelSmall)
                                     }
+                                }
+                            }
+                        }
+
+                        if (draft.source == "OFFLINE" && (draft.rawOcrText.isNotBlank() || !draft.ocrError.isNullOrBlank())) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        if (draft.rawOcrText.isNotBlank()) "متن خام خوانده‌شده توسط OCR آفلاین:" else "پیام تشخیصی OCR آفلاین:",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        if (draft.rawOcrText.isNotBlank()) draft.rawOcrText.take(450) else draft.ocrError.orEmpty(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                             }
                         }
