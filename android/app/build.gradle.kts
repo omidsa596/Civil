@@ -16,10 +16,14 @@ val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     file(releaseKeystorePath).exists()
 
 val geminiApiKey: String = (System.getenv("GEMINI_API_KEY") ?: "")
+    .replace("\r", "")
+    .replace("\n", "")
     .trim()
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
 val defaultAiServerUrl: String = (System.getenv("CIVILLEDGER_AI_SERVER_URL") ?: "")
+    .replace("\r", "")
+    .replace("\n", "")
     .trim()
     .trimEnd('/')
     .replace("\\", "\\\\")
@@ -33,8 +37,8 @@ android {
         applicationId = "com.omidsa596.civilledger"
         minSdk = 29 // Android 10 minimum (mandatory requirement)
         targetSdk = 35
-        versionCode = 4
-        versionName = System.getenv("CIVILLEDGER_VERSION_NAME") ?: "1.3.0"
+        versionCode = 5
+        versionName = System.getenv("CIVILLEDGER_VERSION_NAME") ?: "1.3.1"
 
         // Injected securely at build time (e.g., from GitHub Actions Secrets). Never hardcoded in source control.
         buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")

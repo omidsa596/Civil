@@ -19,19 +19,33 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 
+private class GeminiHttpException(
+    val httpCode: Int,
+    val endpointLabel: String,
+    override val message: String
+) : IllegalStateException(message)
+
 /**
- * Smart AI client supporting zero-setup direct Gemini Interactions API calls
+ * Smart AI client supporting zero-setup direct Gemini calls
  * (via build-time injected BuildConfig.GEMINI_API_KEY from GitHub Secrets)
- * as well as an optional hosted CivilLedger AI backend proxy URL.
+ * with resilient automatic fallback across:
+ *   1. /v1beta/interactions (gemini-helium)
+ *   2. /v1beta/models/gemini-helium:generateContent
+ *   3. /v1beta/models/gemini-3.5-flash-lite:generateContent
+ *   4. Dynamic live model lookup via GET /v1beta/models (only if all above return 404)
  *
+ * Also supports an optional hosted CivilLedger AI backend proxy URL.
  * Security invariant: Never hardcodes raw API keys in source control.
  */
 object AiReceiptClient {
-    private const val GEMINI_INTERACTIONS_ENDPOINT =
-        "https://generativelanguage.googleapis.com/v1beta/interactions"
-    private const val GEMINI_MODEL = "gemini-helium"
+    private const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+    private const val GEMINI_INTERACTIONS_ENDPOINT = "$GEMINI_BASE_URL/interactions"
+    private const val PRIMARY_MODEL = "gemini-helium"
+    private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
-    fun hasDirectKey(): Boolean = BuildConfig.GEMINI_API_KEY.isNotBlank()
+    private fun cleanKey(): String = BuildConfig.GEMINI_API_KEY.replace("\r", "").replace("\n", "").trim()
+
+    fun hasDirectKey(): Boolean = cleanKey().isNotBlank()
 
     fun defaultServerUrl(): String = BuildConfig.DEFAULT_AI_SERVER_URL.trim().trimEnd('/')
 
@@ -65,11 +79,37 @@ object AiReceiptClient {
         }
     }
 
+    private fun formatErrorDetail(code: Int, rawBody: String, endpointLabel: String): String {
+        val parsedMsg = try {
+            val obj = JSONObject(rawBody)
+            when {
+                obj.optJSONObject("error") != null ->
+                    obj.getJSONObject("error").optString("message", "").trim()
+                obj.has("error") -> obj.optString("error", "").trim()
+                obj.has("message") -> obj.optString("message", "").trim()
+                else -> ""
+            }
+        } catch (_: Exception) {
+            rawBody.replace(Regex("<[^>]*>"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(140)
+        }
+        val detail = parsedMsg.ifBlank { "HTTP $code" }
+        return when (code) {
+            400, 401, 403 -> "کلید یا دسترسی Gemini معتبر نیست ($endpointLabel: $detail)."
+            429 -> "سقف درخواست رایگان Gemini موقتاً پر شده است ($detail). کمی بعد دوباره تلاش کنید."
+            404 -> "مسیر یا مدل یافت نشد [$endpointLabel]: $detail"
+            else -> "خطای سرویس [$endpointLabel] ($code): $detail"
+        }
+    }
+
     private fun postJson(
         endpointUrl: String,
+        endpointLabel: String,
         payload: JSONObject,
         headers: Map<String, String> = emptyMap(),
-        timeoutMs: Int = 60_000
+        timeoutMs: Int = 65_000
     ): JSONObject {
         val conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -89,23 +129,7 @@ object AiReceiptClient {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() } ?: ""
             if (code !in 200..299) {
-                val errMsg = try {
-                    val obj = JSONObject(body)
-                    when {
-                        obj.has("error") && obj.optJSONObject("error") != null ->
-                            obj.getJSONObject("error").optString("message", "خطای سرویس ($code)")
-                        else -> obj.optString("error", "خطای سرویس ($code)")
-                    }
-                } catch (_: Exception) {
-                    "خطای سرویس ($code)"
-                }
-                val friendly = when (code) {
-                    400, 401, 403 -> "کلید یا دسترسی Gemini معتبر نیست ($errMsg)."
-                    429 -> "سقف درخواست Gemini موقتاً پر شده است. کمی بعد دوباره تلاش کنید."
-                    404 -> "مدل یا مسیر سرویس یافت نشد ($errMsg)."
-                    else -> errMsg
-                }
-                throw IllegalStateException(friendly)
+                throw GeminiHttpException(code, endpointLabel, formatErrorDetail(code, body, endpointLabel))
             }
             JSONObject(body)
         } finally {
@@ -113,7 +137,73 @@ object AiReceiptClient {
         }
     }
 
-    /** Robustly extracts model text from any Interactions API REST response variant. */
+    private fun getJson(
+        endpointUrl: String,
+        endpointLabel: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutMs: Int = 15_000
+    ): JSONObject {
+        val conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = timeoutMs
+            setRequestProperty("Accept", "application/json")
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+        return try {
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() } ?: ""
+            if (code !in 200..299) {
+                throw GeminiHttpException(code, endpointLabel, formatErrorDetail(code, body, endpointLabel))
+            }
+            JSONObject(body)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** Discovers a live Gemini model supporting generateContent when hardcoded names return 404. */
+    private fun discoverGenerateContentModel(apiKey: String): String? {
+        return try {
+            val resp = getJson(
+                endpointUrl = "$GEMINI_BASE_URL/models",
+                endpointLabel = "models",
+                headers = mapOf("x-goog-api-key" to apiKey)
+            )
+            val arr = resp.optJSONArray("models") ?: return null
+            val candidates = mutableListOf<String>()
+            for (i in 0 until arr.length()) {
+                val m = arr.optJSONObject(i) ?: continue
+                val name = m.optString("name", "").removePrefix("models/")
+                val methods = m.optJSONArray("supportedGenerationMethods") ?: continue
+                var supportsGen = false
+                for (j in 0 until methods.length()) {
+                    if (methods.optString(j) == "generateContent") {
+                        supportsGen = true
+                        break
+                    }
+                }
+                if (supportsGen && name.startsWith("gemini") &&
+                    !name.contains("embedding") && !name.contains("tts") &&
+                    !name.contains("imagen") && !name.contains("image") &&
+                    !name.contains("audio") && !name.contains("live") &&
+                    !name.contains("1.5") && !name.contains("2.0") &&
+                    !name.contains("lyria") && !name.contains("veo")
+                ) {
+                    candidates.add(name)
+                }
+            }
+            candidates.firstOrNull { it.contains("helium") }
+                ?: candidates.firstOrNull { it.contains("flash-lite") }
+                ?: candidates.firstOrNull { it.contains("flash") }
+                ?: candidates.firstOrNull()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Extracts text from Interactions API REST response variants. */
     private fun extractInteractionOutputText(resp: JSONObject): String {
         val direct = resp.optString("output_text", "").trim()
         if (direct.isNotEmpty()) return direct
@@ -158,6 +248,20 @@ object AiReceiptClient {
         return ""
     }
 
+    /** Extracts text from classic generateContent REST response. */
+    private fun extractGenerateContentText(resp: JSONObject): String {
+        val candidates = resp.optJSONArray("candidates") ?: return ""
+        val first = candidates.optJSONObject(0) ?: return ""
+        val content = first.optJSONObject("content") ?: return ""
+        val parts = content.optJSONArray("parts") ?: return ""
+        val sb = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val p = parts.optJSONObject(i) ?: continue
+            sb.append(p.optString("text", ""))
+        }
+        return sb.toString().trim()
+    }
+
     private fun stripMarkdownCodeFence(raw: String): String {
         val t = raw.trim()
         if (t.startsWith("```")) {
@@ -168,19 +272,140 @@ object AiReceiptClient {
         return t
     }
 
-    private fun buildReceiptSystemInstruction(): String = """
-شما یک حسابدار خبره پیمانکاری ساختمان در ایران هستید که رسیدهای بانکی (از جمله بانک قرض‌الحسنه رسالت، ملت، ملی، تجارت، صادرات، شتاب، ساتنا، پایا، کارت‌به‌کارت) و توضیحات متنی/صوتی کاربر را تحلیل می‌کنید.
+    /**
+     * Resilient multi-endpoint runner:
+     * 1) Tries /v1beta/interactions (gemini-helium)
+     * 2) On 404/400/501 tries /v1beta/models/gemini-helium:generateContent
+     * 3) On 404 tries /v1beta/models/gemini-3.5-flash-lite:generateContent
+     * 4) On 404 tries live model discovery via GET /v1beta/models
+     */
+    private fun runGeminiDirectText(
+        apiKey: String,
+        systemInstruction: String,
+        interactionInput: JSONArray,
+        genContentParts: JSONArray,
+        expectJson: Boolean,
+        receiptSchema: JSONObject? = null
+    ): Pair<String, String> {
+        val authHeaders = mapOf("x-goog-api-key" to apiKey)
+        var lastError: Exception? = null
+
+        // Attempt 1: Official Interactions API
+        try {
+            val payload = JSONObject()
+                .put("model", PRIMARY_MODEL)
+                .put("system_instruction", systemInstruction)
+                .put("input", interactionInput)
+                .put("generation_config", JSONObject().put("thinking_level", "low"))
+                .put("store", false)
+            if (expectJson) {
+                val fmt = JSONObject()
+                    .put("type", "text")
+                    .put("mime_type", "application/json")
+                if (receiptSchema != null) fmt.put("schema", receiptSchema)
+                payload.put("response_format", fmt)
+            }
+            val resp = postJson(GEMINI_INTERACTIONS_ENDPOINT, "interactions/$PRIMARY_MODEL", payload, authHeaders, 75_000)
+            val txt = extractInteractionOutputText(resp)
+            if (txt.isNotBlank()) return txt to "interactions/$PRIMARY_MODEL"
+            lastError = IllegalStateException("پاسخ خالی از interactions/$PRIMARY_MODEL دریافت شد.")
+        } catch (ex: GeminiHttpException) {
+            lastError = ex
+            if (ex.httpCode in listOf(401, 403, 429)) throw ex
+        } catch (ex: Exception) {
+            lastError = ex
+        }
+
+        // Attempts 2 & 3: Classic generateContent endpoint (universal REST compatibility)
+        val modelQueue = mutableListOf(PRIMARY_MODEL, FALLBACK_MODEL)
+        val tried = mutableSetOf<String>()
+        var idx = 0
+        while (idx < modelQueue.size) {
+            val model = modelQueue[idx++]
+            if (!tried.add(model)) continue
+            try {
+                val gcPayload = JSONObject()
+                    .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))
+                    .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", genContentParts)))
+                if (expectJson) {
+                    gcPayload.put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+                }
+                val resp = postJson(
+                    endpointUrl = "$GEMINI_BASE_URL/models/$model:generateContent",
+                    endpointLabel = "generateContent/$model",
+                    payload = gcPayload,
+                    headers = authHeaders,
+                    timeoutMs = 75_000
+                )
+                val txt = extractGenerateContentText(resp)
+                if (txt.isNotBlank()) return txt to "generateContent/$model"
+                lastError = IllegalStateException("پاسخ خالی از generateContent/$model دریافت شد.")
+            } catch (ex: GeminiHttpException) {
+                lastError = ex
+                if (ex.httpCode in listOf(401, 403, 429)) throw ex
+                if (ex.httpCode == 404 && idx >= modelQueue.size && tried.size <= 2) {
+                    discoverGenerateContentModel(apiKey)?.let { found ->
+                        if (found !in tried) modelQueue.add(found)
+                    }
+                }
+            } catch (ex: Exception) {
+                lastError = ex
+            }
+        }
+
+        throw lastError ?: IllegalStateException("اتصال به Gemini برقرار نشد.")
+    }
+
+    private fun buildReceiptSystemInstruction(includeJsonTemplate: Boolean): String {
+        val base = """
+شما یک حسابدار خبره پیمانکاری ساختمان در ایران هستید که رسیدهای بانکی (از جمله بانک قرض‌الحسنه رسالت، ملت، ملی، تجارت، صادرات، سپه، بلوبانک، شتاب، ساتنا، پایا، کارت‌به‌کارت) و توضیحات متنی/صوتی کاربر را دقیق تحلیل می‌کنید.
 قواعد قطعی و غیرقابل چشم‌پوشی:
 1. هیچ عددی یا اطلاعاتی را حدس نزن و جعل نکن. هر فیلدی که روی رسید خوانا نیست یا وجود ندارد را دقیقاً "نامشخص" بگذار و برای مبلغ ناخوانا null برگردان.
-2. شماره پیگیری، شماره ارجاع، شماره تراکنش و شماره سپرده را کاملاً جدا از هم بخوان و یکی فرض نکن.
-3. مبلغ را به عدد صحیح ریال (بدون اعشار) برگردان. اگر واحد روی رسید یا توضیح کاربر «تومان» است، دقیقاً در ۱۰ ضرب کن تا به ریال تبدیل شود.
+2. شماره پیگیری (trackingNumber)، شماره ارجاع (referenceNumber)، شماره تراکنش (transactionNumber - ممکن است شامل حروف و عدد باشد مثل رسید رسالت) و شماره سپرده (depositNumber) را کاملاً جدا از هم بخوان و هرگز یکی فرض نکن.
+3. مبلغ را به عدد صحیح ریال (بدون اعشار و بدون کاما) برگردان. اگر واحد روی رسید یا توضیح کاربر «تومان» است، دقیقاً در ۱۰ ضرب کن تا به ریال تبدیل شود. اگر «ریال» است، همان عدد را بگذار.
 4. خرید ابزار جدید را با suggestedKind = TOOL_PURCHASE پیشنهاد بده (نه هزینه جاری).
-5. تعمیر ابزار را با PROJECT_EXPENSE پیشنهاد بده.
+5. تعمیر ابزار را با suggestedKind = PROJECT_EXPENSE پیشنهاد بده.
 6. علی‌الحساب اکیپ را CREW_ADVANCE پیشنهاد بده.
-7. اگر توضیح یا رسید شامل چند قلم هزینه متفاوت است (مثل دریل، مته، لوازم مصرفی)، آن‌ها را در آرایه items تفکیک کن.
-8. اگر اطلاعات پروژه، مرحله، دسته‌بندی یا شخص در متن/صدا آمده، از فهرست زمینه‌ی ارائه‌شده تطبیق بده و پیشنهاد بده.
-9. تمام متن‌ها و هشدارها به فارسی شفاف و دقیق باشند.
+7. اگر توضیح یا رسید شامل چند قلم هزینه متفاوت است، آن‌ها را در آرایه items تفکیک کن.
+8. نام پروژه، اکیپ یا شریک مرتبط را از فهرست زمینه‌ی ارائه‌شده تطبیق بده و پیشنهاد بده.
+9. تاریخ شمسی را به فرمت YYYY/MM/DD (با ارقام انگلیسی) برگردان؛ ساعت را HH:MM.
+10. تمام متن‌های توضیحی و هشدارها به فارسی شفاف و دقیق باشند.
 """.trimIndent()
+
+        if (!includeJsonTemplate) return base
+        return base + "\n\nفقط یک شیء JSON معتبر با دقیقاً همین کلیدها برگردان:\n" + """
+{
+  "sourceBankName": "string یا نامشخص",
+  "destBankName": "string یا نامشخص",
+  "sourceCardNumber": "string یا نامشخص",
+  "destCardNumber": "string یا نامشخص",
+  "sourceHolderName": "string یا نامشخص",
+  "destHolderName": "string یا نامشخص",
+  "accountNumber": "string یا نامشخص",
+  "iban": "string یا نامشخص",
+  "transactionNumber": "string یا نامشخص",
+  "trackingNumber": "string یا نامشخص",
+  "referenceNumber": "string یا نامشخص",
+  "depositNumber": "string یا نامشخص",
+  "amountRial": 0,
+  "currencyDetected": "ریال یا تومان یا نامشخص",
+  "dateJalali": "YYYY/MM/DD یا نامشخص",
+  "timeText": "HH:MM یا نامشخص",
+  "sourceDescription": "string یا نامشخص",
+  "destDescription": "string یا نامشخص",
+  "bankStatus": "موفق یا ناموفق یا نامشخص",
+  "bankNote": "string یا نامشخص",
+  "suggestedKind": "EMPLOYER_RECEIPT | CREW_PAYMENT | CREW_ADVANCE | DAILY_WORKER_PAYMENT | PROJECT_EXPENSE | TOOL_PURCHASE | PARTNER_CONTRIBUTION | PARTNER_EXPENSE_PAYMENT | PARTNER_DRAWING | PARTNER_EXECUTIVE_WAGE | BANK_TRANSFER | DEBT_PAYMENT | RECEIVABLE_COLLECTION | RETENTION_COLLECTION | PENALTY_CONTRACTOR | PENALTY_EMPLOYER | ADJUSTMENT",
+  "suggestedProjectName": "string یا نامشخص",
+  "suggestedStageName": "string یا نامشخص",
+  "suggestedCategoryName": "string یا نامشخص",
+  "suggestedPartnerOrCrewName": "string یا نامشخص",
+  "warnings": ["..."],
+  "items": [{"title": "...", "amountRial": 0, "suggestedCategoryName": "...", "note": "..."}],
+  "overallNote": "خلاصه فارسی کوتاه"
+}
+""".trimIndent()
+    }
 
     private fun buildReceiptSchema(): JSONObject {
         val props = JSONObject().apply {
@@ -218,23 +443,12 @@ object AiReceiptClient {
                         "enum",
                         JSONArray(
                             listOf(
-                                "EMPLOYER_RECEIPT",
-                                "CREW_PAYMENT",
-                                "CREW_ADVANCE",
-                                "DAILY_WORKER_PAYMENT",
-                                "PROJECT_EXPENSE",
-                                "TOOL_PURCHASE",
-                                "PARTNER_CONTRIBUTION",
-                                "PARTNER_EXPENSE_PAYMENT",
-                                "PARTNER_DRAWING",
-                                "PARTNER_EXECUTIVE_WAGE",
-                                "BANK_TRANSFER",
-                                "DEBT_PAYMENT",
-                                "RECEIVABLE_COLLECTION",
-                                "RETENTION_COLLECTION",
-                                "PENALTY_CONTRACTOR",
-                                "PENALTY_EMPLOYER",
-                                "ADJUSTMENT"
+                                "EMPLOYER_RECEIPT", "CREW_PAYMENT", "CREW_ADVANCE",
+                                "DAILY_WORKER_PAYMENT", "PROJECT_EXPENSE", "TOOL_PURCHASE",
+                                "PARTNER_CONTRIBUTION", "PARTNER_EXPENSE_PAYMENT", "PARTNER_DRAWING",
+                                "PARTNER_EXECUTIVE_WAGE", "BANK_TRANSFER", "DEBT_PAYMENT",
+                                "RECEIVABLE_COLLECTION", "RETENTION_COLLECTION",
+                                "PENALTY_CONTRACTOR", "PENALTY_EMPLOYER", "ADJUSTMENT"
                             )
                         )
                     )
@@ -243,32 +457,20 @@ object AiReceiptClient {
             put("suggestedStageName", strProp("نام مرحله پیشنهادی یا نامشخص"))
             put("suggestedCategoryName", strProp("نام دسته‌بندی هزینه پیشنهادی یا نامشخص"))
             put("suggestedPartnerOrCrewName", strProp("نام شریک/اکیپ/کارگر مرتبط یا نامشخص"))
-            put(
-                "warnings",
-                JSONObject()
-                    .put("type", "array")
-                    .put("items", JSONObject().put("type", "string"))
-                    .put("description", "هشدارها درباره بخش‌های ناخوانا، کمبود اطلاعات یا موارد نیازمند بررسی کاربر")
-            )
+            put("warnings", JSONObject().put("type", "array").put("items", JSONObject().put("type", "string")))
             put(
                 "items",
-                JSONObject()
-                    .put("type", "array")
-                    .put(
-                        "items",
+                JSONObject().put("type", "array").put(
+                    "items",
+                    JSONObject().put("type", "object").put(
+                        "properties",
                         JSONObject()
-                            .put("type", "object")
-                            .put(
-                                "properties",
-                                JSONObject()
-                                    .put("title", JSONObject().put("type", "string"))
-                                    .put("amountRial", JSONObject().put("type", JSONArray().put("integer").put("null")))
-                                    .put("suggestedCategoryName", JSONObject().put("type", "string"))
-                                    .put("note", JSONObject().put("type", "string"))
-                            )
-                            .put("required", JSONArray(listOf("title", "amountRial", "suggestedCategoryName", "note")))
-                    )
-                    .put("description", "اگر رسید/توضیح چندقلمی است هر قلم را جدا کن")
+                            .put("title", JSONObject().put("type", "string"))
+                            .put("amountRial", JSONObject().put("type", JSONArray().put("integer").put("null")))
+                            .put("suggestedCategoryName", JSONObject().put("type", "string"))
+                            .put("note", JSONObject().put("type", "string"))
+                    ).put("required", JSONArray(listOf("title", "amountRial", "suggestedCategoryName", "note")))
+                )
             )
             put("overallNote", strProp("خلاصه فارسی کوتاه برای بازبینی کاربر"))
         }
@@ -285,11 +487,7 @@ object AiReceiptClient {
                 "warnings", "items", "overallNote"
             )
         )
-
-        return JSONObject()
-            .put("type", "object")
-            .put("properties", props)
-            .put("required", req)
+        return JSONObject().put("type", "object").put("properties", props).put("required", req)
     }
 
     suspend fun checkHealth(baseUrl: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
@@ -297,44 +495,26 @@ object AiReceiptClient {
         if (target.isNotBlank()) {
             return@withContext try {
                 val clean = normalizeBaseUrl(target)
-                val conn = (URL("$clean/api/health").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 8_000
-                    readTimeout = 8_000
-                }
-                try {
-                    val code = conn.responseCode
-                    val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
-                    if (code in 200..299) {
-                        val obj = JSONObject(body)
-                        val aiReady = obj.optBoolean("aiConfigured", false)
-                        true to if (aiReady) "اتصال سرور برقرار است و Gemini فعال است."
-                        else "سرور پاسخ داد ولی کلید AI روی سرور تنظیم نشده است."
-                    } else {
-                        false to "پاسخ نامعتبر از سرور (کد $code)."
-                    }
-                } finally {
-                    conn.disconnect()
-                }
+                val obj = getJson("$clean/api/health", "server/health")
+                val aiReady = obj.optBoolean("aiConfigured", false)
+                true to if (aiReady) "اتصال سرور برقرار است و Gemini فعال است."
+                else "سرور پاسخ داد ولی کلید AI روی سرور تنظیم نشده است."
             } catch (ex: Exception) {
                 false to (ex.message ?: "خطا در برقراری ارتباط با سرور.")
             }
         }
 
-        if (hasDirectKey()) {
+        val key = cleanKey()
+        if (key.isNotBlank()) {
             return@withContext try {
-                val payload = JSONObject()
-                    .put("model", GEMINI_MODEL)
-                    .put("input", "پاسخ فقط: OK")
-                    .put("store", false)
-                    .put("generation_config", JSONObject().put("thinking_level", "minimal"))
-                postJson(
-                    endpointUrl = GEMINI_INTERACTIONS_ENDPOINT,
-                    payload = payload,
-                    headers = mapOf("x-goog-api-key" to BuildConfig.GEMINI_API_KEY),
-                    timeoutMs = 20_000
+                val (_, usedRoute) = runGeminiDirectText(
+                    apiKey = key,
+                    systemInstruction = "پاسخ فقط OK بده.",
+                    interactionInput = JSONArray().put(JSONObject().put("type", "text").put("text", "OK")),
+                    genContentParts = JSONArray().put(JSONObject().put("text", "OK")),
+                    expectJson = false
                 )
-                true to "اتصال مستقیم به Gemini برقرار و آماده است."
+                true to "اتصال مستقیم به Gemini برقرار است ($usedRoute)."
             } catch (ex: Exception) {
                 false to (ex.message ?: "خطا در اتصال مستقیم به Gemini.")
             }
@@ -348,44 +528,35 @@ object AiReceiptClient {
         if (effectiveServer.isNotBlank()) {
             val clean = normalizeBaseUrl(effectiveServer)
             val payload = JSONObject().put("audioDataUrl", audioDataUrl)
-            val resp = postJson("$clean/api/transcribe-audio", payload, timeoutMs = 45_000)
+            val resp = postJson("$clean/api/transcribe-audio", "server/transcribe", payload, timeoutMs = 45_000)
             return@withContext resp.optString("transcript", "").trim()
         }
 
-        require(hasDirectKey()) {
+        val key = cleanKey()
+        require(key.isNotBlank()) {
             "سرویس هوش مصنوعی فعال نیست (کلید GEMINI_API_KEY هنگام بیلد گیت‌هاب تنظیم نشده است)."
         }
 
         val (mimeType, b64) = stripDataUrl(audioDataUrl)
-        val inputArr = JSONArray()
-            .put(
-                JSONObject()
-                    .put("type", "audio")
-                    .put("mime_type", mimeType)
-                    .put("data", b64)
-            )
-            .put(
-                JSONObject()
-                    .put("type", "text")
-                    .put("text", "متن فارسی این توضیح صوتی مالی پیمانکاری را دقیق و کامل بنویس.")
-            )
+        val sys = "فقط متن گفته‌شده به زبان فارسی را دقیق و بدون اضافه کردن توضیح اضافی رونویسی کن. اعداد و مبالغ را واضح بنویس."
+        val prompt = "متن فارسی این توضیح صوتی مالی پیمانکاری را دقیق و کامل بنویس."
 
-        val payload = JSONObject()
-            .put("model", GEMINI_MODEL)
-            .put(
-                "system_instruction",
-                "فقط متن گفته‌شده به زبان فارسی را دقیق و بدون اضافه کردن توضیح اضافی یا علامت اضافه رونویسی کن. اعداد را واضح بنویس."
-            )
-            .put("input", inputArr)
-            .put("store", false)
+        val interactionInput = JSONArray()
+            .put(JSONObject().put("type", "audio").put("mime_type", mimeType).put("data", b64))
+            .put(JSONObject().put("type", "text").put("text", prompt))
 
-        val resp = postJson(
-            endpointUrl = GEMINI_INTERACTIONS_ENDPOINT,
-            payload = payload,
-            headers = mapOf("x-goog-api-key" to BuildConfig.GEMINI_API_KEY),
-            timeoutMs = 60_000
+        val genParts = JSONArray()
+            .put(JSONObject().put("inline_data", JSONObject().put("mime_type", mimeType).put("data", b64)))
+            .put(JSONObject().put("text", prompt))
+
+        val (text, _) = runGeminiDirectText(
+            apiKey = key,
+            systemInstruction = sys,
+            interactionInput = interactionInput,
+            genContentParts = genParts,
+            expectJson = false
         )
-        extractInteractionOutputText(resp).trim()
+        text.trim()
     }
 
     suspend fun scanReceipt(
@@ -429,53 +600,48 @@ object AiReceiptClient {
                 put("voiceTranscript", voiceTranscript)
                 put("context", ctxJson)
             }
-            val resp = postJson("$clean/api/scan-receipt", payload, timeoutMs = 65_000)
+            val resp = postJson("$clean/api/scan-receipt", "server/scan", payload, timeoutMs = 65_000)
             resp.getJSONObject("draft")
         } else {
-            require(hasDirectKey()) {
+            val key = cleanKey()
+            require(key.isNotBlank()) {
                 "سرویس هوش مصنوعی فعال نیست (کلید GEMINI_API_KEY هنگام بیلد گیت‌هاب تنظیم نشده است)."
             }
-            val inputParts = JSONArray()
-            if (!imageDataUrl.isNullOrBlank()) {
-                val (mimeType, b64) = stripDataUrl(imageDataUrl)
-                inputParts.put(
-                    JSONObject()
-                        .put("type", "image")
-                        .put("mime_type", mimeType)
-                        .put("data", b64)
-                )
-            }
+
             val promptText = buildList {
-                add("لطفاً این سند/رسید مالی و توضیحات کاربر را دقیق تحلیل کن و خروجی JSON مطابق اسکیما برگردان.")
+                add("لطفاً این سند/رسید مالی و توضیحات کاربر را دقیق تحلیل کن و خروجی JSON مطابق قالب خواسته‌شده برگردان.")
                 if (userNote.isNotBlank()) add("توضیح متنی کاربر: $userNote")
                 if (voiceTranscript.isNotBlank()) add("متن تبدیل‌شده از توضیح صوتی کاربر: $voiceTranscript")
                 add("زمینه سیستم (فهرست پروژه‌ها، اکیپ‌ها، شرکا و دسته‌بندی‌ها): $ctxJson")
             }.joinToString("\n")
-            inputParts.put(JSONObject().put("type", "text").put("text", promptText))
 
-            val payload = JSONObject()
-                .put("model", GEMINI_MODEL)
-                .put("system_instruction", buildReceiptSystemInstruction())
-                .put("input", inputParts)
-                .put("generation_config", JSONObject().put("thinking_level", "low"))
-                .put("store", false)
-                .put(
-                    "response_format",
-                    JSONObject()
-                        .put("type", "text")
-                        .put("mime_type", "application/json")
-                        .put("schema", buildReceiptSchema())
+            val interactionInput = JSONArray()
+            val genParts = JSONArray()
+            if (!imageDataUrl.isNullOrBlank()) {
+                val (mimeType, b64) = stripDataUrl(imageDataUrl)
+                interactionInput.put(
+                    JSONObject().put("type", "image").put("mime_type", mimeType).put("data", b64)
                 )
+                genParts.put(
+                    JSONObject().put("inline_data", JSONObject().put("mime_type", mimeType).put("data", b64))
+                )
+            }
+            interactionInput.put(JSONObject().put("type", "text").put("text", promptText))
+            genParts.put(JSONObject().put("text", promptText))
 
-            val resp = postJson(
-                endpointUrl = GEMINI_INTERACTIONS_ENDPOINT,
-                payload = payload,
-                headers = mapOf("x-goog-api-key" to BuildConfig.GEMINI_API_KEY),
-                timeoutMs = 75_000
+            val (rawResp, _) = runGeminiDirectText(
+                apiKey = key,
+                systemInstruction = buildReceiptSystemInstruction(includeJsonTemplate = true),
+                interactionInput = interactionInput,
+                genContentParts = genParts,
+                expectJson = true,
+                receiptSchema = buildReceiptSchema()
             )
-            val rawText = stripMarkdownCodeFence(extractInteractionOutputText(resp))
-            require(rawText.isNotBlank()) { "پاسخ معتبری از Gemini دریافت نشد." }
-            JSONObject(rawText)
+            val cleanJson = stripMarkdownCodeFence(rawResp)
+            val startIdx = cleanJson.indexOf('{')
+            val endIdx = cleanJson.lastIndexOf('}')
+            val sliced = if (startIdx >= 0 && endIdx > startIdx) cleanJson.substring(startIdx, endIdx + 1) else cleanJson
+            JSONObject(sliced)
         }
 
         mapDraftJson(draftJson, userNote, voiceTranscript, projects, crews, partners)
@@ -577,6 +743,13 @@ object AiReceiptClient {
             }
         }
 
+        val fallbackNote = listOf(
+            d.optString("sourceDescription", "").takeUnless { it == "نامشخص" },
+            d.optString("bankNote", "").takeUnless { it == "نامشخص" },
+            userNote.ifBlank { null },
+            voiceTranscript.ifBlank { null }
+        ).filterNotNull().distinct().joinToString(" · ")
+
         return SmartReceiptDraft(
             sourceBankName = d.optString("sourceBankName", "نامشخص"),
             destBankName = d.optString("destBankName", "نامشخص"),
@@ -600,7 +773,7 @@ object AiReceiptClient {
             suggestedProjectId = matchedProj?.id,
             suggestedCrewId = matchedCrew?.id,
             suggestedPartnerId = matchedPartner?.id,
-            overallNote = d.optString("overallNote", userNote.ifBlank { voiceTranscript }),
+            overallNote = d.optString("overallNote", "").ifBlank { fallbackNote },
             warnings = warns,
             items = items,
             source = "GEMINI"

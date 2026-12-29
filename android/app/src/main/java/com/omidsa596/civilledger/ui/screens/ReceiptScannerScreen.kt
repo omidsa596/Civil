@@ -249,7 +249,7 @@ fun ReceiptScannerScreen(
                 val draft = if (aiReady) {
                     try {
                         val imgUrl = overrideImageFile?.let { file ->
-                            withContext(Dispatchers.IO) { ReceiptStorage.fileToCompressedDataUrl(file, maxDim = 1400, quality = 84) }
+                            withContext(Dispatchers.IO) { ReceiptStorage.fileToCompressedDataUrl(file, maxDim = 1920, quality = 88) }
                         }
                         AiReceiptClient.scanReceipt(
                             baseUrl = serverUrl,
@@ -577,8 +577,8 @@ fun ReceiptScannerScreen(
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
-                                Spacer(Modifier.width(6.dp))
-                                Text(if (isRecordingAudio) "توقف و تحلیل" else "ضبط صوت (Gemini)")
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isRecordingAudio) "توقف و تحلیل" else "ضبط صوتی AI", maxLines = 1)
                             }
                         }
                         OutlinedButton(
@@ -588,7 +588,7 @@ fun ReceiptScannerScreen(
                         ) {
                             Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
                             Spacer(Modifier.width(4.dp))
-                            Text("گفتار گوشی")
+                            Text("گفتار گوشی", maxLines = 1)
                         }
                     }
 

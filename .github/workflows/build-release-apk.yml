@@ -96,7 +96,7 @@ jobs:
             echo "tag_name=${RAW_TAG}" >> "$GITHUB_OUTPUT"
           else
             echo "is_tag=false" >> "$GITHUB_OUTPUT"
-            echo "version_name=1.3.0-run.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+            echo "version_name=1.3.1-run.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
             echo "tag_name=" >> "$GITHUB_OUTPUT"
           fi
 
@@ -120,12 +120,12 @@ jobs:
       - name: Check AI secret availability
         shell: bash
         env:
-          AI_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AI_KEY: ${{ secrets.GEMINI_API_KEY || secrets.New_repository_secret }}
         run: |
           if [[ -n "$AI_KEY" ]]; then
-            echo "GEMINI_API_KEY secret detected. Built-in Gemini AI OCR & voice transcription enabled."
+            echo "AI API key secret detected. Built-in Gemini AI OCR & voice transcription enabled."
           else
-            echo "::warning::GEMINI_API_KEY secret is not set in GitHub Secrets. Add it under Settings > Secrets and variables > Actions to enable zero-setup AI scanning in the APK."
+            echo "::warning::Neither GEMINI_API_KEY nor New_repository_secret is set in GitHub Secrets. Add GEMINI_API_KEY under Settings > Secrets and variables > Actions."
           fi
 
       - name: Run Android unit tests
@@ -133,7 +133,7 @@ jobs:
 
       - name: Build Debug APK
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.New_repository_secret }}
           CIVILLEDGER_AI_SERVER_URL: ${{ secrets.CIVILLEDGER_AI_SERVER_URL }}
           CIVILLEDGER_VERSION_NAME: ${{ steps.version.outputs.version_name }}
         run: $GRADLE_CMD assembleDebug --stacktrace
@@ -176,7 +176,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.New_repository_secret }}
           CIVILLEDGER_AI_SERVER_URL: ${{ secrets.CIVILLEDGER_AI_SERVER_URL }}
           CIVILLEDGER_VERSION_NAME: ${{ steps.version.outputs.version_name }}
         run: $GRADLE_CMD assembleRelease --stacktrace
