@@ -396,25 +396,25 @@ object SmartReceiptParser {
             warnings.add("مبلغ از تصویر (به فرض ریال) استخراج شد؛ لطفاً ریال/تومان بودن آن را بررسی و تأیید کنید.")
         }
 
-        // 6. Extract distinct receipt numbers (Persian labeled multiline first, then strict token classification)
+        // 6. Extract distinct receipt numbers (Persian labeled multiline/glued/ZWNJ first, then strict token classification)
         var tracking = extractLabeledValue(
             searchLines,
-            Regex("""(?:کد پیگیری|شماره پیگیری|پیگیری)"""),
+            Regex("""(?:کد[\s‌]*پیگیری|شماره[\s‌]*پیگیری|پیگیری)"""),
             Regex("""(\d{4,24})""")
         ) ?: "نامشخص"
         var reference = extractLabeledValue(
             searchLines,
-            Regex("""(?:شماره ارجاع|شماره مرجع|ارجاع|مرجع)"""),
+            Regex("""(?:شماره[\s‌]*ارجاع|شماره[\s‌]*مرجع|ارجاع|مرجع)"""),
             Regex("""(\d{4,24})""")
         ) ?: "نامشخص"
         var txNumber = extractLabeledValue(
             searchLines,
-            Regex("""(?:شماره تراکنش|کد تراکنش|تراکنش)"""),
+            Regex("""(?:شماره[\s‌]*تراکنش|کد[\s‌]*تراکنش|تراکنش)"""),
             Regex("""([A-Za-z0-9]{6,32})""")
         )?.takeIf { it.any { ch -> ch.isDigit() } && (it.all { ch -> ch.isDigit() } || isPlausibleAlphanumericTxId(it)) } ?: "نامشخص"
         val depositNumber = extractLabeledValue(
             searchLines,
-            Regex("""(?:شماره سپرده|سپرده)"""),
+            Regex("""(?:شماره[\s‌]*سپرده|سپرده|شماره[\s‌]*حساب)"""),
             Regex("""(\d{4,24})""")
         ) ?: "نامشخص"
 
@@ -451,19 +451,29 @@ object SmartReceiptParser {
             }
         }
 
-        // 7. Holder names, bank status & bank names
-        val holderRegex = Regex("""([\u0600-\u06FF\s]{3,40})""")
-        val sourceHolder = extractLabeledValue(searchLines, Regex("""(?:نام فرستنده|فرستنده|واریزکننده)"""), holderRegex) ?: "نامشخص"
-        val destHolder = extractLabeledValue(searchLines, Regex("""(?:دارنده کارت|نام دارنده|به نام|نام گیرنده|گیرنده)"""), holderRegex) ?: "نامشخص"
+        // 7. Holder names, bank status & bank names (handles glued labels like "نام صاحب‌حساب" and "وجهموفق")
+        val holderRegex = Regex("""([\u0600-\u06FF\u200C\s]{3,40})""")
+        val sourceHolder = extractLabeledValue(
+            searchLines,
+            Regex("""(?:نام[\s‌]*صاحب[\s‌]*حساب|صاحب[\s‌]*حساب|نام[\s‌]*فرستنده|فرستنده|واریز[\s‌]*کننده)"""),
+            holderRegex
+        )?.takeUnless { it.contains("شماره") || it.contains("مبلغ") || it.contains("مقصد") || it.contains("پیگیری") || it.contains("زمان") }
+            ?: "نامشخص"
+        val destHolder = extractLabeledValue(
+            searchLines,
+            Regex("""(?:دارنده[\s‌]*کارت|نام[\s‌]*دارنده|به[\s‌]*نام|نام[\s‌]*گیرنده|گیرنده)"""),
+            holderRegex
+        )?.takeUnless { it.contains("شماره") || it.contains("مبلغ") || it.contains("پیگیری") || it.contains("زمان") }
+            ?: "نامشخص"
         val bankStatus = when {
-            searchText.contains("تراکنش موفق") || searchText.contains("با موفقیت انجام شد") || searchText.contains("موفق") -> "تراکنش موفق"
+            searchText.contains("تراکنش موفق") || searchText.contains("با موفقیت") || searchText.contains("موفق") -> "تراکنش موفق"
             searchText.contains("ناموفق") -> "ناموفق"
             else -> "نامشخص"
         }
 
-        val explicitSourceBank = extractLabeledValue(searchLines, Regex("""(?:بانک مبدأ|بانک مبدا|بانک مبداء)"""), Regex("""([\u0600-\u06FF‌\s]{2,25})"""))
+        val explicitSourceBank = extractLabeledValue(searchLines, Regex("""(?:بانک[\s‌]*مبدأ|بانک[\s‌]*مبدا|بانک[\s‌]*مبداء|انتقال[\s‌]*از)"""), Regex("""([\u0600-\u06FF‌\s]{2,25})"""))
             ?.let { b -> bankNames.firstOrNull { b.contains(it) } }
-        val explicitDestBank = extractLabeledValue(searchLines, Regex("""(?:بانک مقصد)"""), Regex("""([\u0600-\u06FF‌\s]{2,25})"""))
+        val explicitDestBank = extractLabeledValue(searchLines, Regex("""(?:بانک[\s‌]*مقصد|به[\s‌]*مقصد)"""), Regex("""([\u0600-\u06FF‌\s]{2,25})"""))
             ?.let { b -> bankNames.firstOrNull { b.contains(it) } }
         val matchedBanks = bankNames.filter { searchText.contains(it) }
         val sourceBank = explicitSourceBank ?: matchedBanks.firstOrNull() ?: bankFromCard(sourceCard.takeUnless { it == "نامشخص" }) ?: "نامشخص"

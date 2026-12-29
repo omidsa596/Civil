@@ -37,8 +37,8 @@ android {
         applicationId = "com.omidsa596.civilledger"
         minSdk = 29 // Android 10 minimum (mandatory requirement)
         targetSdk = 35
-        versionCode = 9
-        versionName = System.getenv("CIVILLEDGER_VERSION_NAME") ?: "1.6.0"
+        versionCode = 10
+        versionName = System.getenv("CIVILLEDGER_VERSION_NAME") ?: "1.7.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

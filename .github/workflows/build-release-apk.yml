@@ -96,7 +96,7 @@ jobs:
             echo "tag_name=${RAW_TAG}" >> "$GITHUB_OUTPUT"
           else
             echo "is_tag=false" >> "$GITHUB_OUTPUT"
-            echo "version_name=1.6.0-run.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+            echo "version_name=1.7.0-run.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
             echo "tag_name=" >> "$GITHUB_OUTPUT"
           fi
 

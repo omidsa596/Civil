@@ -30,25 +30,45 @@ data class OfflineOcrResult(
     val engineLabel: String = "Tesseract فارسی"
 )
 
+private data class HocrLine(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val text: String
+) {
+    val centerY: Float get() = (top + bottom) / 2f
+    val height: Int get() = (bottom - top).coerceAtLeast(1)
+}
+
 /**
- * Hybrid 100% offline on-device OCR optimized for Iranian bank receipts:
- *  - Primary engine: Tesseract4Android (LSTM `fas` best + `eng` fast) — reads REAL Persian text
- *    ("مبلغ انتقال", "شماره پیگیری", "قرض‌الحسنه رسالت", holder names) AND Persian digits (۰۱۲۳۴۵۶۷۸۹).
- *  - Preprocessing:
- *      1. EXIF upright rotation.
- *      2. Automatic Android status-bar & bottom gesture-bar crop on tall phone screenshots
- *         (prevents phone clock like "PM 7:00" or "0.3KB/s 53%" from polluting receipt time!).
- *      3. Solid side-margin trim & crisp upscale for small fonts.
- *      4. Gentle anti-watermark grayscale + contrast (fades cyan/green "تراکنش موفق" stamp
- *         without destroying delicate Persian dots) + auto-invert for dark-mode screenshots.
- *  - Helper engine: ML Kit Latin ONLY runs for verified ASCII fallback tokens (English masked
- *    cards, IR IBAN, alphanumeric tx IDs) when Tesseract fails or on pure-English receipts.
- *    ML Kit's garbled Latin gibberish on Persian text is NEVER mixed into the Persian output!
+ * Row-aligned hybrid 100% offline OCR tuned for two-column Iranian banking receipts
+ * (Saderat, Resalat, Mellat, Melli, Sepah, Tejarat, Blu, Pasargad).
+ *
+ * Key breakthrough vs plain `getUTF8Text()`:
+ *  1. Uses `fas` (`tessdata_best`) ALONE — prevents mid-line RTL/LTR switching gibberish
+ *     like "Fl" / "PV, ۵۰ (Jb" caused by mixing `fas+eng`.
+ *  2. Uses `PSM_SPARSE_TEXT` + `api.getHOCRText(0)` bounding boxes to pair RIGHT-column
+ *     Persian labels ("مبلغ", "شماره پیگیری", "زمان", "نام صاحب حساب") with their EXACT
+ *     LEFT-column values ("۳۷,۵۰۰,۰۰۰ ریال", "۹۶۳۷۲۲", "۱۴۰۵/۱۰/۰۷") on the same horizontal row!
+ *  3. Uses clean grayscale first (letting Tesseract's own adaptive Otsu threshold handle crisp
+ *     screenshots like Bank Saderat), then falls back to anti-watermark bleached contrast only if
+ *     key receipt signals (amount/date/tracking) are still missing.
+ *  4. Crops Android status-bar chrome on tall phone screenshots so the phone clock never leaks.
  */
 object OfflineOcrHelper {
     private const val TESS_DIR_NAME = "tesseract"
     private const val TESS_SUBDIR = "tessdata"
     private val persianCharRegex = Regex("""[\u0600-\u06FF]""")
+    private val hocrLineRegex = Regex(
+        """<span[^>]*class=['"]ocr_line['"][^>]*title=['"][^'"]*bbox\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)[^'"]*['"][^>]*>(.*?)</span>\s*(?=</span>|<span[^>]*class=['"]ocr_line|</p>|</div>|$)""",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+    )
+    private val hocrWordRegex = Regex(
+        """<span[^>]*class=['"]ocrx_word['"][^>]*title=['"][^'"]*bbox\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)[^'"]*['"][^>]*>(.*?)</span>""",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+    )
+    private val htmlTagRegex = Regex("""<[^>]+>""")
 
     suspend fun recognizeTextFromFile(context: Context, file: File): OfflineOcrResult =
         withContext(Dispatchers.IO) {
@@ -63,12 +83,13 @@ object OfflineOcrHelper {
 
             val errors = mutableListOf<String>()
             var passCount = 0
-            var tessText = ""
-            var engineLabel = "Tesseract فارسی"
+            var bestText = ""
+            var engineLabel = "Tesseract فارسی (سطربندی هوشمند)"
 
             val upright = decodeUprightHighRes(file, maxWidth = 1600, maxHeight = 3600)
             var prepared: Bitmap? = null
-            var enhanced: Bitmap? = null
+            var cleanGray: Bitmap? = null
+            var bleachedGray: Bitmap? = null
 
             try {
                 if (upright != null) {
@@ -77,58 +98,95 @@ object OfflineOcrHelper {
                     if (trimmed !== noStatusBar && noStatusBar !== upright) {
                         noStatusBar.recycle()
                     }
-                    val scaled = ensureOptimalWidth(trimmed, minWidth = 1120, maxWidth = 1600)
+                    val scaled = ensureOptimalWidth(trimmed, minWidth = 1200, maxWidth = 1600)
                     if (scaled !== trimmed && trimmed !== upright) {
                         trimmed.recycle()
                     }
                     prepared = scaled
-                    enhanced = enhanceForPersianReceiptOcr(scaled)
+                    cleanGray = toCleanGrayscale(scaled)
+                    bleachedGray = toWatermarkBleachedGrayscale(scaled)
                 }
 
-                // 1. Primary: Tesseract Persian (+ English) offline LSTM OCR
+                // 1. Primary: Tesseract Persian-only (`fas`) with hOCR row-pairing on two-column receipts
                 val tessDataSetup = ensureTessDataCopied(context)
                 if (tessDataSetup.error != null) {
                     errors.add(tessDataSetup.error)
-                } else if (enhanced != null) {
-                    val lang = if (tessDataSetup.hasEng) "fas+eng" else "fas"
-                    engineLabel = if (tessDataSetup.hasEng) "Tesseract فارسی+انگلیسی" else "Tesseract فارسی"
+                } else if (cleanGray != null) {
+                    val primaryLang = "fas"
+                    val candidates = mutableListOf<String>()
+
+                    // Pass 1: SPARSE_TEXT on clean grayscale + hOCR row pairing (best for 2-column Iranian bank receipts)
                     try {
-                        tessText = runTesseract(tessDataSetup.rootDir, lang, enhanced, TessBaseAPI.PageSegMode.PSM_AUTO)
+                        val hocr1 = runTesseractHocr(tessDataSetup.rootDir, primaryLang, cleanGray, TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT)
                         passCount++
-                        // Retry with single-block layout if sparse/short result
-                        if (tessText.trim().length < 40) {
-                            val retry = runTesseract(tessDataSetup.rootDir, lang, enhanced, TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK)
-                            passCount++
-                            if (retry.trim().length > tessText.trim().length) {
-                                tessText = retry
-                            }
-                        }
-                        // Retry on un-bleached original scaled image if contrast filter stripped faint colored text
-                        if (countPersianChars(tessText) < 6 && prepared != null) {
-                            val rawRetry = runTesseract(tessDataSetup.rootDir, lang, prepared, TessBaseAPI.PageSegMode.PSM_AUTO)
-                            passCount++
-                            if (rawRetry.trim().length > tessText.trim().length) {
-                                tessText = rawRetry
-                            }
-                        }
+                        val rows1 = hocrToAlignedRows(hocr1)
+                        if (rows1.isNotBlank()) candidates.add(rows1)
                     } catch (t: Throwable) {
-                        errors.add("Tesseract: ${t.message ?: t.javaClass.simpleName}")
+                        errors.add("TessSparse: ${t.message ?: t.javaClass.simpleName}")
                     }
+
+                    // Pass 2: If missing key numeric signals (amount/date/tracking), retry with watermark-bleached image & SINGLE_BLOCK
+                    val currentBest = candidates.maxByOrNull { receiptSignalScore(it) } ?: ""
+                    if (receiptSignalScore(currentBest) < 3 && bleachedGray != null) {
+                        try {
+                            val hocr2 = runTesseractHocr(tessDataSetup.rootDir, primaryLang, bleachedGray, TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT)
+                            passCount++
+                            val rows2 = hocrToAlignedRows(hocr2)
+                            if (rows2.isNotBlank()) candidates.add(rows2)
+                        } catch (t: Throwable) {
+                            errors.add("TessBleached: ${t.message ?: t.javaClass.simpleName}")
+                        }
+                    }
+
+                    val bestAfterSparse = candidates.maxByOrNull { receiptSignalScore(it) } ?: ""
+                    if (receiptSignalScore(bestAfterSparse) < 3) {
+                        try {
+                            val target = if (bleachedGray != null && countPersianChars(bestAfterSparse) < 12) bleachedGray else cleanGray
+                            val hocr3 = runTesseractHocr(tessDataSetup.rootDir, primaryLang, target, TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK)
+                            passCount++
+                            val rows3 = hocrToAlignedRows(hocr3)
+                            if (rows3.isNotBlank()) candidates.add(rows3)
+                        } catch (t: Throwable) {
+                            errors.add("TessBlock: ${t.message ?: t.javaClass.simpleName}")
+                        }
+                    }
+
+                    // Pass 3 (last-resort if receipt has mostly left/right separated columns): crop left-value & right-label bands
+                    val bestBeforeSplit = candidates.maxByOrNull { receiptSignalScore(it) } ?: ""
+                    if (receiptSignalScore(bestBeforeSplit) < 2 && cleanGray.width >= 600) {
+                        try {
+                            val leftHalf = Bitmap.createBitmap(cleanGray, 0, 0, (cleanGray.width * 0.60f).toInt(), cleanGray.height)
+                            val leftHocr = try {
+                                runTesseractHocr(tessDataSetup.rootDir, primaryLang, leftHalf, TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK)
+                            } finally {
+                                if (!leftHalf.isRecycled) leftHalf.recycle()
+                            }
+                            passCount++
+                            val leftRows = hocrToAlignedRows(leftHocr)
+                            if (leftRows.isNotBlank()) {
+                                candidates.add(if (bestBeforeSplit.isNotBlank()) "$bestBeforeSplit\n$leftRows" else leftRows)
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+
+                    bestText = candidates
+                        .map { raw ->
+                            raw.lineSequence()
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() && !isLikelyStatusBarLine(it) }
+                                .joinToString("\n")
+                                .trim()
+                        }
+                        .maxByOrNull { receiptSignalScore(it) * 1000 + it.length }
+                        .orEmpty()
                 }
 
-                val persianCharCount = countPersianChars(tessText)
-                val cleanTessLines = tessText.lineSequence()
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() && !isLikelyStatusBarLine(it) }
-                    .toList()
-                val filteredTess = cleanTessLines.joinToString("\n").trim()
+                val persianCount = countPersianChars(bestText)
 
-                // 2. Helper / Fallback: ML Kit Latin ONLY on cropped receipt (never raw status bar!)
-                //    - If Tesseract read real Persian text (>= 6 chars), extract ONLY strictly-verified
-                //      ASCII receipt tokens (masked card / IR IBAN / alphanumeric tx ID) from ML Kit.
-                //    - If Tesseract failed or returned no Persian, fall back to ML Kit text (minus status bar).
-                if (persianCharCount >= 6) {
-                    val mlTarget = prepared ?: enhanced
+                // 2. Helper: ML Kit Latin ONLY extracts strictly-verified ASCII tokens (masked cards, IR IBAN, hex tx IDs)
+                if (persianCount >= 6) {
+                    val mlTarget = prepared ?: cleanGray
                     val asciiExtras = if (mlTarget != null) {
                         try {
                             val mlRaw = runMlKitOnBitmap(mlTarget)
@@ -140,12 +198,12 @@ object OfflineOcrHelper {
                     } else {
                         emptyList()
                     }
-                    val missingExtras = asciiExtras.filter { tok -> !filteredTess.contains(tok, ignoreCase = true) }
+                    val missingExtras = asciiExtras.filter { tok -> !bestText.contains(tok, ignoreCase = true) }
                     val merged = if (missingExtras.isNotEmpty()) {
                         engineLabel = "ترکیبی (Tesseract فارسی + ML Kit)"
-                        "$filteredTess\n${missingExtras.joinToString("\n")}"
+                        "$bestText\n${missingExtras.joinToString("\n")}"
                     } else {
-                        filteredTess
+                        bestText
                     }
                     return@withContext OfflineOcrResult(
                         text = merged.trim(),
@@ -155,14 +213,10 @@ object OfflineOcrHelper {
                     )
                 }
 
-                // Fallback when Tesseract didn't produce Persian text (e.g., pure English receipt or missing assets)
+                // Fallback for pure-English receipts or when fas.traineddata is unavailable
                 val mlFallback = try {
-                    val target = prepared ?: enhanced
-                    val raw = if (target != null) {
-                        runMlKitOnBitmap(target)
-                    } else {
-                        runMlKitFromFile(context, file)
-                    }
+                    val target = prepared ?: cleanGray
+                    val raw = if (target != null) runMlKitOnBitmap(target) else runMlKitFromFile(context, file)
                     passCount++
                     raw.lineSequence()
                         .map { it.trim() }
@@ -174,31 +228,125 @@ object OfflineOcrHelper {
                     ""
                 }
 
-                val bestText = if (filteredTess.length >= mlFallback.length) filteredTess else mlFallback
-                val finalEngine = if (filteredTess.length >= mlFallback.length && filteredTess.isNotBlank()) {
+                val finalText = if (bestText.length >= mlFallback.length) bestText else mlFallback
+                val finalEngine = if (bestText.length >= mlFallback.length && bestText.isNotBlank()) {
                     engineLabel
                 } else {
-                    "ML Kit لاتین (مدل فارسی در دسترس نبود)"
+                    "ML Kit لاتین"
                 }
-                val errorMsg = if (bestText.isBlank() && errors.isNotEmpty()) {
+                val errOut = if (finalText.isBlank() && errors.isNotEmpty()) {
                     errors.distinct().joinToString(" | ").take(260)
-                } else if (errors.isNotEmpty() && finalEngine.startsWith("ML Kit")) {
+                } else if (errors.isNotEmpty() && finalEngine == "ML Kit لاتین") {
                     errors.distinct().joinToString(" | ").take(220)
-                } else {
-                    null
-                }
+                } else null
                 return@withContext OfflineOcrResult(
-                    text = bestText,
+                    text = finalText,
                     passCount = passCount,
-                    error = errorMsg,
+                    error = errOut,
                     engineLabel = finalEngine
                 )
             } finally {
-                if (enhanced != null && !enhanced.isRecycled) enhanced.recycle()
+                if (bleachedGray != null && !bleachedGray.isRecycled) bleachedGray.recycle()
+                if (cleanGray != null && !cleanGray.isRecycled) cleanGray.recycle()
                 if (prepared != null && prepared !== upright && !prepared.isRecycled) prepared.recycle()
                 if (upright != null && !upright.isRecycled) upright.recycle()
             }
         }
+
+    /** Scores how many real receipt fields appear in an OCR pass so we pick the cleanest result. */
+    private fun receiptSignalScore(text: String): Int {
+        if (text.isBlank()) return 0
+        val en = text
+            .replace('۰', '0').replace('۱', '1').replace('۲', '2').replace('۳', '3').replace('۴', '4')
+            .replace('۵', '5').replace('۶', '6').replace('۷', '7').replace('۸', '8').replace('۹', '9')
+            .replace('٬', ',').replace('،', ',')
+        var score = 0
+        if (Regex("""\d{1,3}(?:[,.]\d{3}){1,4}""").containsMatchIn(en)) score += 2
+        if (Regex("""1[34]\d{2}[/\-.]\d{1,2}[/\-.]\d{1,2}""").containsMatchIn(en)) score += 2
+        if (Regex("""(?:[01]?\d|2[0-3]):[0-5]\d:[0-5]\d""").containsMatchIn(en)) score += 1
+        if (Regex("""\b\d{5,9}\b""").containsMatchIn(en)) score += 1
+        if (en.contains("مبلغ") || en.contains("پیگیری") || en.contains("موفق")) score += 1
+        return score
+    }
+
+    /**
+     * Parses Tesseract hOCR bounding boxes and groups words/lines lying on the SAME horizontal row
+     * right-to-left (label : value), fixing two-column Iranian bank receipts!
+     */
+    private fun hocrToAlignedRows(hocr: String): String {
+        if (hocr.isBlank()) return ""
+        val items = mutableListOf<HocrLine>()
+
+        // Prefer word-level bbox grouping so a single mis-grouped block never mixes columns
+        for (m in hocrWordRegex.findAll(hocr)) {
+            val l = m.groupValues[1].toIntOrNull() ?: continue
+            val t = m.groupValues[2].toIntOrNull() ?: continue
+            val r = m.groupValues[3].toIntOrNull() ?: continue
+            val b = m.groupValues[4].toIntOrNull() ?: continue
+            val raw = decodeHtmlEntities(htmlTagRegex.replace(m.groupValues[5], "")).trim()
+            if (raw.isNotEmpty() && raw != "|" && raw != "_") {
+                items.add(HocrLine(l, t, r, b, raw))
+            }
+        }
+
+        if (items.isEmpty()) {
+            // Fallback to line-level parsing if word tags were absent
+            for (m in hocrLineRegex.findAll(hocr)) {
+                val l = m.groupValues[1].toIntOrNull() ?: continue
+                val t = m.groupValues[2].toIntOrNull() ?: continue
+                val r = m.groupValues[3].toIntOrNull() ?: continue
+                val b = m.groupValues[4].toIntOrNull() ?: continue
+                val raw = decodeHtmlEntities(htmlTagRegex.replace(m.groupValues[5], " ")).replace(Regex("""\s+"""), " ").trim()
+                if (raw.isNotEmpty()) items.add(HocrLine(l, t, r, b, raw))
+            }
+        }
+
+        if (items.isEmpty()) return ""
+
+        // Sort top-to-bottom, cluster words sharing roughly the same horizontal baseline
+        val sortedByY = items.sortedBy { it.centerY }
+        val rows = mutableListOf<MutableList<HocrLine>>()
+        for (item in sortedByY) {
+            val matchingRow = rows.lastOrNull { row ->
+                val avgCy = row.map { it.centerY }.average().toFloat()
+                val avgH = row.map { it.height }.average().toFloat()
+                val tol = (maxOf(avgH, item.height.toFloat()) * 0.65f).coerceAtLeast(14f)
+                abs(item.centerY - avgCy) <= tol
+            }
+            if (matchingRow != null) matchingRow.add(item) else rows.add(mutableListOf(item))
+        }
+
+        // Within each row, sort RIGHT-to-LEFT (descending x) and insert " : " across wide column gaps
+        return rows.joinToString("\n") { row ->
+            val rtl = row.sortedByDescending { it.right }
+            val sb = StringBuilder()
+            for (i in rtl.indices) {
+                val cur = rtl[i]
+                if (i > 0) {
+                    val prev = rtl[i - 1]
+                    val gap = prev.left - cur.right
+                    val refH = maxOf(prev.height, cur.height)
+                    if (gap > refH * 2.5f) {
+                        sb.append(" : ")
+                    } else {
+                        sb.append(' ')
+                    }
+                }
+                sb.append(cur.text)
+            }
+            sb.toString().trim()
+        }
+    }
+
+    private fun decodeHtmlEntities(raw: String): String {
+        return raw
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&nbsp;", " ")
+    }
 
     private data class TessSetupResult(val rootDir: File, val hasEng: Boolean, val error: String? = null)
 
@@ -240,7 +388,7 @@ object OfflineOcrHelper {
         }
     }
 
-    private fun runTesseract(rootDir: File, language: String, bitmap: Bitmap, psm: Int): String {
+    private fun runTesseractHocr(rootDir: File, language: String, bitmap: Bitmap, psm: Int): String {
         val api = TessBaseAPI()
         return try {
             val ok = api.init(rootDir.absolutePath, language, TessBaseAPI.OEM_LSTM_ONLY)
@@ -250,7 +398,9 @@ object OfflineOcrHelper {
             api.setPageSegMode(psm)
             api.setVariable("preserve_interword_spaces", "1")
             api.setImage(bitmap)
-            api.getUTF8Text().orEmpty()
+            // Trigger recognition and return structured hOCR with word bounding boxes
+            val hocr = api.getHOCRText(0).orEmpty()
+            if (hocr.contains("ocrx_word") || hocr.contains("ocr_line")) hocr else ""
         } finally {
             try {
                 api.recycle()
@@ -302,11 +452,8 @@ object OfflineOcrHelper {
         }
     }
 
-    private fun countPersianChars(text: String): Int {
-        return persianCharRegex.findAll(text).count()
-    }
+    private fun countPersianChars(text: String): Int = persianCharRegex.findAll(text).count()
 
-    /** Detects Android status bar lines (clock, network speed, carrier/battery) so they never pollute receipt fields. */
     private fun isLikelyStatusBarLine(line: String): Boolean {
         val u = line.uppercase()
         if (u.contains("KB/S") || u.contains("MB/S") || u.contains("B/S")) return true
@@ -316,45 +463,31 @@ object OfflineOcrHelper {
         return false
     }
 
-    /** Keeps ONLY verified ASCII receipt tokens (masked card, IR IBAN, alphanumeric tx ID) from ML Kit. */
     private fun extractVerifiedAsciiTokens(mlRaw: String): List<String> {
         val out = LinkedHashSet<String>()
-        val clean = mlRaw
-            .replace('–', '-')
-            .replace('—', '-')
-            .replace('×', 'x')
-        // Masked card numbers with dashes/spaces (e.g., 5041-72xx-xxxx-5832)
+        val clean = mlRaw.replace('–', '-').replace('—', '-').replace('×', 'x')
         Regex("""\b\d{4}[-\s]\d{2}[xX*]{2}[-\s][xX*]{4}[-\s]\d{4}\b""").findAll(clean).forEach {
             out.add(it.value.replace(" ", "-"))
         }
-        // Valid 24-digit IR IBANs
         Regex("""\bIR\d{22,24}\b""", RegexOption.IGNORE_CASE).findAll(clean.replace(" ", "")).forEach {
             out.add(it.value.uppercase())
         }
-        // Alphanumeric hex/tx IDs (8..20 chars, >= 5 digits, <= 4 letters, no 'xx', no IR prefix)
         Regex("""\b[a-fA-F0-9]{10,24}\b""").findAll(clean).forEach { m ->
             val t = m.value
-            if (t.count { it.isDigit() } >= 5 && t.any { it.isLetter() }) {
-                out.add(t)
-            }
+            if (t.count { it.isDigit() } >= 5 && t.any { it.isLetter() }) out.add(t)
         }
         return out.toList()
     }
 
-    /**
-     * Crops top Android status bar (clock, network speed, battery) and bottom gesture nav bar
-     * strictly on tall phone screenshots (aspect >= 1.85, height >= 1200).
-     * Never crops regular camera photos of paper receipts.
-     */
     private fun cropPhoneScreenshotChrome(src: Bitmap): Bitmap {
         val w = src.width
         val h = src.height
         val aspect = h.toFloat() / w.coerceAtLeast(1).toFloat()
         if (aspect < 1.85f || h < 1200) return src
-        val topCrop = (h * 0.048f).toInt().coerceIn(36, 150)
-        val bottomCrop = (h * 0.025f).toInt().coerceIn(18, 90)
+        val topCrop = (h * 0.052f).toInt().coerceIn(40, 165)
+        val bottomCrop = (h * 0.028f).toInt().coerceIn(20, 96)
         val newH = h - topCrop - bottomCrop
-        if (newH < (h * 0.80f).toInt()) return src
+        if (newH < (h * 0.78f).toInt()) return src
         return Bitmap.createBitmap(src, 0, topCrop, w, newH)
     }
 
@@ -382,9 +515,7 @@ object OfflineOcrHelper {
                 val r = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
                 if (r !== decoded) decoded.recycle()
                 r
-            } else {
-                decoded
-            }
+            } else decoded
 
             if (rotated.config != Bitmap.Config.ARGB_8888) {
                 val copy = rotated.copy(Bitmap.Config.ARGB_8888, false)
@@ -392,9 +523,7 @@ object OfflineOcrHelper {
                     rotated.recycle()
                     copy
                 } else rotated
-            } else {
-                rotated
-            }
+            } else rotated
         } catch (_: Throwable) {
             null
         }
@@ -418,119 +547,80 @@ object OfflineOcrHelper {
         val w = src.width
         val h = src.height
         if (w < 300 || h < 300) return src
-
         val bg = src.getPixel(4, h / 2)
-        val bgR = Color.red(bg)
-        val bgG = Color.green(bg)
-        val bgB = Color.blue(bg)
+        val bgR = Color.red(bg); val bgG = Color.green(bg); val bgB = Color.blue(bg)
         val bgLuma = (bgR + bgG + bgB) / 3
-
-        fun isMarginColumn(x: Int): Boolean {
-            var diffCount = 0
-            val samples = 28
-            for (i in 1..samples) {
-                val y = (h * i) / (samples + 1)
-                val p = src.getPixel(x, y)
-                val dr = abs(Color.red(p) - bgR)
-                val dg = abs(Color.green(p) - bgG)
-                val db = abs(Color.blue(p) - bgB)
-                val lumaDiff = abs(((Color.red(p) + Color.green(p) + Color.blue(p)) / 3) - bgLuma)
-                if (dr + dg + db > 28 || lumaDiff > 16) {
-                    diffCount++
-                    if (diffCount > 1) return false
+        fun isMarginCol(x: Int): Boolean {
+            var diff = 0
+            for (i in 1..28) {
+                val p = src.getPixel(x, (h * i) / 29)
+                val dr = abs(Color.red(p) - bgR); val dg = abs(Color.green(p) - bgG); val db = abs(Color.blue(p) - bgB)
+                val ld = abs(((Color.red(p) + Color.green(p) + Color.blue(p)) / 3) - bgLuma)
+                if (dr + dg + db > 28 || ld > 16) {
+                    diff++
+                    if (diff > 1) return false
                 }
             }
             return true
         }
-
         val step = (w / 180).coerceAtLeast(2)
-        var left = 0
-        while (left < w / 3 && isMarginColumn(left)) left += step
-        var right = w - 1
-        while (right > (w * 2) / 3 && isMarginColumn(right)) right -= step
-
+        var left = 0; while (left < w / 3 && isMarginCol(left)) left += step
+        var right = w - 1; while (right > (w * 2) / 3 && isMarginCol(right)) right -= step
         val cropW = right - left + 1
         return if (cropW in (w / 3)..(w - w / 10)) {
             val pad = (w * 0.02f).toInt()
-            val safeLeft = (left - pad).coerceAtLeast(0)
-            val safeRight = (right + pad).coerceAtMost(w - 1)
-            val safeW = (safeRight - safeLeft + 1).coerceAtLeast(1)
-            Bitmap.createBitmap(src, safeLeft, 0, safeW, h)
-        } else {
-            src
-        }
+            val safeL = (left - pad).coerceAtLeast(0)
+            val safeR = (right + pad).coerceAtMost(w - 1)
+            Bitmap.createBitmap(src, safeL, 0, (safeR - safeL + 1).coerceAtLeast(1), h)
+        } else src
     }
 
     private fun ensureOptimalWidth(src: Bitmap, minWidth: Int, maxWidth: Int): Bitmap {
-        val w = src.width
-        val h = src.height
+        val w = src.width; val h = src.height
         if (w <= 0 || h <= 0) return src
         return when {
             w < minWidth -> {
                 val scale = (minWidth.toFloat() / w.toFloat()).coerceAtMost(2.5f)
-                val targetW = (w * scale).toInt().coerceAtMost(maxWidth)
-                val targetH = (h * (targetW.toFloat() / w.toFloat())).toInt().coerceAtMost(4200)
-                Bitmap.createScaledBitmap(src, targetW, targetH, true)
+                val tw = (w * scale).toInt().coerceAtMost(maxWidth)
+                val th = (h * (tw.toFloat() / w.toFloat())).toInt().coerceAtMost(4200)
+                Bitmap.createScaledBitmap(src, tw, th, true)
             }
             w > maxWidth -> {
                 val scale = maxWidth.toFloat() / w.toFloat()
-                val targetH = (h * scale).toInt().coerceAtMost(4200)
-                Bitmap.createScaledBitmap(src, maxWidth, targetH, true)
+                Bitmap.createScaledBitmap(src, maxWidth, (h * scale).toInt().coerceAtMost(4200), true)
             }
             else -> src
         }
     }
 
-    /**
-     * Gentle Persian-safe preprocessing:
-     *  - Samples background brightness; inverts dark-mode receipts to black-on-white for Tesseract.
-     *  - Red/green weighted grayscale fades faint cyan/blue diagonal watermarks ("تراکنش موفق").
-     *  - Moderate contrast (1.65f / -85f) preserves delicate Persian dots (پ، چ، ث، ژ).
-     */
-    private fun enhanceForPersianReceiptOcr(src: Bitmap): Bitmap {
-        val samplePixels = listOf(
+    /** Clean grayscale (auto-inverts dark mode) so Tesseract's native Otsu thresholding preserves thin digits. */
+    private fun toCleanGrayscale(src: Bitmap): Bitmap {
+        val sample = listOf(
             src.getPixel(src.width / 8, src.height / 4),
             src.getPixel(src.width / 2, src.height / 2),
             src.getPixel((src.width * 7) / 8, (src.height * 3) / 4)
         )
-        val avgLuma = samplePixels.map { (Color.red(it) + Color.green(it) + Color.blue(it)) / 3 }.average()
-        val isDarkMode = avgLuma < 105.0
-
+        val isDark = sample.map { (Color.red(it) + Color.green(it) + Color.blue(it)) / 3 }.average() < 105.0
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-        val gray = ColorMatrix(
-            floatArrayOf(
-                0.45f, 0.45f, 0.10f, 0f, 0f,
-                0.45f, 0.45f, 0.10f, 0f, 0f,
-                0.45f, 0.45f, 0.10f, 0f, 0f,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-        if (isDarkMode) {
-            val invert = ColorMatrix(
-                floatArrayOf(
-                    -1f, 0f, 0f, 0f, 255f,
-                    0f, -1f, 0f, 0f, 255f,
-                    0f, 0f, -1f, 0f, 255f,
-                    0f, 0f, 0f, 1f, 0f
-                )
-            )
-            gray.postConcat(invert)
+        val m = ColorMatrix().apply { setSaturation(0f) }
+        if (isDark) {
+            m.postConcat(ColorMatrix(floatArrayOf(-1f, 0f, 0f, 0f, 255f, 0f, -1f, 0f, 0f, 255f, 0f, 0f, -1f, 0f, 255f, 0f, 0f, 0f, 1f, 0f)))
         }
-        val contrast = 1.65f
-        val offset = -85f
-        val boost = ColorMatrix(
-            floatArrayOf(
-                contrast, 0f, 0f, 0f, offset,
-                0f, contrast, 0f, 0f, offset,
-                0f, 0f, contrast, 0f, offset,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-        gray.postConcat(boost)
-        paint.colorFilter = ColorMatrixColorFilter(gray)
+        paint.colorFilter = ColorMatrixColorFilter(m)
+        canvas.drawBitmap(src, 0f, 0f, paint)
+        return out
+    }
+
+    /** Secondary anti-watermark pass for receipts with faint diagonal cyan/green stamps (like Resalat). */
+    private fun toWatermarkBleachedGrayscale(src: Bitmap): Bitmap {
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val m = ColorMatrix(floatArrayOf(0.45f, 0.45f, 0.10f, 0f, 0f, 0.45f, 0.45f, 0.10f, 0f, 0f, 0.45f, 0.45f, 0.10f, 0f, 0f, 0f, 0f, 0f, 1f, 0f))
+        m.postConcat(ColorMatrix(floatArrayOf(1.65f, 0f, 0f, 0f, -85f, 0f, 1.65f, 0f, 0f, -85f, 0f, 0f, 1.65f, 0f, -85f, 0f, 0f, 0f, 1f, 0f)))
+        paint.colorFilter = ColorMatrixColorFilter(m)
         canvas.drawBitmap(src, 0f, 0f, paint)
         return out
     }
