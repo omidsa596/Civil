@@ -78,6 +78,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.omidsa596.civilledger.data.AiReceiptClient
+import com.omidsa596.civilledger.data.OfflineOcrHelper
 import com.omidsa596.civilledger.data.ReceiptStorage
 import com.omidsa596.civilledger.data.local.BankAccountEntity
 import com.omidsa596.civilledger.data.local.CrewEntity
@@ -261,12 +262,14 @@ fun ReceiptScannerScreen(
                             partners = partners
                         )
                     } catch (aiErr: Exception) {
-                        statusError = "خطا در تحلیل آنلاین Gemini: ${aiErr.message ?: "نامشخص"}. تحلیل آفلاین جایگزین انجام شد."
-                        SmartReceiptParser.parseOffline(userNote, overrideTranscript, projects, crews, partners)
+                        val ocrText = overrideImageFile?.let { f -> OfflineOcrHelper.recognizeTextFromFile(f) }.orEmpty()
+                        statusError = "خطا در تحلیل آنلاین Gemini: ${aiErr.message ?: "نامشخص"}. تحلیل آفلاین با OCR گوشی انجام شد."
+                        SmartReceiptParser.parseOffline(userNote, overrideTranscript, projects, crews, partners, ocrImageText = ocrText)
                     }
                 } else {
-                    statusError = "کلید GEMINI_API_KEY هنگام ساخت APK تنظیم نشده است؛ فعلاً تحلیل آفلاین انجام شد."
-                    SmartReceiptParser.parseOffline(userNote, overrideTranscript, projects, crews, partners)
+                    val ocrText = overrideImageFile?.let { f -> OfflineOcrHelper.recognizeTextFromFile(f) }.orEmpty()
+                    statusError = "کلید GEMINI_API_KEY در این بیلد تنظیم نشده است؛ تحلیل آفلاین با OCR گوشی انجام شد."
+                    SmartReceiptParser.parseOffline(userNote, overrideTranscript, projects, crews, partners, ocrImageText = ocrText)
                 }
                 applyDraft(draft)
                 onNotify(

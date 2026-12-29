@@ -47,7 +47,10 @@ object AiReceiptClient {
 
     fun hasDirectKey(): Boolean = cleanKey().isNotBlank()
 
-    fun defaultServerUrl(): String = BuildConfig.DEFAULT_AI_SERVER_URL.trim().trimEnd('/')
+    fun defaultServerUrl(): String {
+        val raw = BuildConfig.DEFAULT_AI_SERVER_URL.replace("\r", "").replace("\n", "").trim().trimEnd('/')
+        return if (raw.startsWith("https://") || raw.startsWith("http://")) raw else ""
+    }
 
     fun isAiConfigured(serverUrl: String): Boolean {
         return serverUrl.isNotBlank() || defaultServerUrl().isNotBlank() || hasDirectKey()
@@ -56,8 +59,8 @@ object AiReceiptClient {
     fun activeModeLabel(serverUrl: String): String {
         val effectiveServer = serverUrl.trim().ifBlank { defaultServerUrl() }
         return when {
-            effectiveServer.isNotBlank() -> "Gemini سرور"
             hasDirectKey() -> "Gemini مستقیم"
+            effectiveServer.isNotBlank() -> "Gemini سرور"
             else -> "آفلاین"
         }
     }
@@ -491,19 +494,6 @@ object AiReceiptClient {
     }
 
     suspend fun checkHealth(baseUrl: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        val target = baseUrl.trim().ifBlank { defaultServerUrl() }
-        if (target.isNotBlank()) {
-            return@withContext try {
-                val clean = normalizeBaseUrl(target)
-                val obj = getJson("$clean/api/health", "server/health")
-                val aiReady = obj.optBoolean("aiConfigured", false)
-                true to if (aiReady) "اتصال سرور برقرار است و Gemini فعال است."
-                else "سرور پاسخ داد ولی کلید AI روی سرور تنظیم نشده است."
-            } catch (ex: Exception) {
-                false to (ex.message ?: "خطا در برقراری ارتباط با سرور.")
-            }
-        }
-
         val key = cleanKey()
         if (key.isNotBlank()) {
             return@withContext try {
@@ -520,43 +510,55 @@ object AiReceiptClient {
             }
         }
 
+        val target = baseUrl.trim().ifBlank { defaultServerUrl() }
+        if (target.isNotBlank()) {
+            return@withContext try {
+                val clean = normalizeBaseUrl(target)
+                val obj = getJson("$clean/api/health", "server/health")
+                val aiReady = obj.optBoolean("aiConfigured", false)
+                true to if (aiReady) "اتصال سرور برقرار است و Gemini فعال است."
+                else "سرور پاسخ داد ولی کلید AI روی سرور تنظیم نشده است."
+            } catch (ex: Exception) {
+                false to (ex.message ?: "خطا در برقراری ارتباط با سرور.")
+            }
+        }
+
         false to "هنوز کلید GEMINI_API_KEY هنگام ساخت APK یا آدرس سرور تنظیم نشده است."
     }
 
     suspend fun transcribeAudio(baseUrl: String, audioDataUrl: String): String = withContext(Dispatchers.IO) {
-        val effectiveServer = baseUrl.trim().ifBlank { defaultServerUrl() }
-        if (effectiveServer.isNotBlank()) {
-            val clean = normalizeBaseUrl(effectiveServer)
-            val payload = JSONObject().put("audioDataUrl", audioDataUrl)
-            val resp = postJson("$clean/api/transcribe-audio", "server/transcribe", payload, timeoutMs = 45_000)
-            return@withContext resp.optString("transcript", "").trim()
+        val key = cleanKey()
+        if (key.isNotBlank()) {
+            val (mimeType, b64) = stripDataUrl(audioDataUrl)
+            val sys = "فقط متن گفته‌شده به زبان فارسی را دقیق و بدون اضافه کردن توضیح اضافی رونویسی کن. اعداد و مبالغ را واضح بنویس."
+            val prompt = "متن فارسی این توضیح صوتی مالی پیمانکاری را دقیق و کامل بنویس."
+
+            val interactionInput = JSONArray()
+                .put(JSONObject().put("type", "audio").put("mime_type", mimeType).put("data", b64))
+                .put(JSONObject().put("type", "text").put("text", prompt))
+
+            val genParts = JSONArray()
+                .put(JSONObject().put("inline_data", JSONObject().put("mime_type", mimeType).put("data", b64)))
+                .put(JSONObject().put("text", prompt))
+
+            val (text, _) = runGeminiDirectText(
+                apiKey = key,
+                systemInstruction = sys,
+                interactionInput = interactionInput,
+                genContentParts = genParts,
+                expectJson = false
+            )
+            return@withContext text.trim()
         }
 
-        val key = cleanKey()
-        require(key.isNotBlank()) {
+        val effectiveServer = baseUrl.trim().ifBlank { defaultServerUrl() }
+        require(effectiveServer.isNotBlank()) {
             "سرویس هوش مصنوعی فعال نیست (کلید GEMINI_API_KEY هنگام بیلد گیت‌هاب تنظیم نشده است)."
         }
-
-        val (mimeType, b64) = stripDataUrl(audioDataUrl)
-        val sys = "فقط متن گفته‌شده به زبان فارسی را دقیق و بدون اضافه کردن توضیح اضافی رونویسی کن. اعداد و مبالغ را واضح بنویس."
-        val prompt = "متن فارسی این توضیح صوتی مالی پیمانکاری را دقیق و کامل بنویس."
-
-        val interactionInput = JSONArray()
-            .put(JSONObject().put("type", "audio").put("mime_type", mimeType).put("data", b64))
-            .put(JSONObject().put("type", "text").put("text", prompt))
-
-        val genParts = JSONArray()
-            .put(JSONObject().put("inline_data", JSONObject().put("mime_type", mimeType).put("data", b64)))
-            .put(JSONObject().put("text", prompt))
-
-        val (text, _) = runGeminiDirectText(
-            apiKey = key,
-            systemInstruction = sys,
-            interactionInput = interactionInput,
-            genContentParts = genParts,
-            expectJson = false
-        )
-        text.trim()
+        val clean = normalizeBaseUrl(effectiveServer)
+        val payload = JSONObject().put("audioDataUrl", audioDataUrl)
+        val resp = postJson("$clean/api/transcribe-audio", "server/transcribe", payload, timeoutMs = 45_000)
+        resp.optString("transcript", "").trim()
     }
 
     suspend fun scanReceipt(
@@ -569,6 +571,7 @@ object AiReceiptClient {
         partners: List<PartnerEntity>
     ): SmartReceiptDraft = withContext(Dispatchers.IO) {
         val effectiveServer = baseUrl.trim().ifBlank { defaultServerUrl() }
+        val key = cleanKey()
         val ctxJson = JSONObject().apply {
             put("projects", JSONArray().apply {
                 projects.forEach { p ->
@@ -592,22 +595,7 @@ object AiReceiptClient {
             })
         }
 
-        val draftJson: JSONObject = if (effectiveServer.isNotBlank()) {
-            val clean = normalizeBaseUrl(effectiveServer)
-            val payload = JSONObject().apply {
-                if (!imageDataUrl.isNullOrBlank()) put("imageDataUrl", imageDataUrl)
-                put("userNote", userNote)
-                put("voiceTranscript", voiceTranscript)
-                put("context", ctxJson)
-            }
-            val resp = postJson("$clean/api/scan-receipt", "server/scan", payload, timeoutMs = 65_000)
-            resp.getJSONObject("draft")
-        } else {
-            val key = cleanKey()
-            require(key.isNotBlank()) {
-                "سرویس هوش مصنوعی فعال نیست (کلید GEMINI_API_KEY هنگام بیلد گیت‌هاب تنظیم نشده است)."
-            }
-
+        val draftJson: JSONObject = if (key.isNotBlank()) {
             val promptText = buildList {
                 add("لطفاً این سند/رسید مالی و توضیحات کاربر را دقیق تحلیل کن و خروجی JSON مطابق قالب خواسته‌شده برگردان.")
                 if (userNote.isNotBlank()) add("توضیح متنی کاربر: $userNote")
@@ -642,6 +630,19 @@ object AiReceiptClient {
             val endIdx = cleanJson.lastIndexOf('}')
             val sliced = if (startIdx >= 0 && endIdx > startIdx) cleanJson.substring(startIdx, endIdx + 1) else cleanJson
             JSONObject(sliced)
+        } else {
+            require(effectiveServer.isNotBlank()) {
+                "سرویس هوش مصنوعی فعال نیست (کلید GEMINI_API_KEY هنگام بیلد گیت‌هاب تنظیم نشده است)."
+            }
+            val clean = normalizeBaseUrl(effectiveServer)
+            val payload = JSONObject().apply {
+                if (!imageDataUrl.isNullOrBlank()) put("imageDataUrl", imageDataUrl)
+                put("userNote", userNote)
+                put("voiceTranscript", voiceTranscript)
+                put("context", ctxJson)
+            }
+            val resp = postJson("$clean/api/scan-receipt", "server/scan", payload, timeoutMs = 65_000)
+            resp.getJSONObject("draft")
         }
 
         mapDraftJson(draftJson, userNote, voiceTranscript, projects, crews, partners)

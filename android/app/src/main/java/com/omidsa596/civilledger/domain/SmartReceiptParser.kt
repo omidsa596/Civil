@@ -68,19 +68,54 @@ object SmartReceiptParser {
         "تعمیر", "سرویس", "تعویض قطعه", "روغن", "تعمیرگاه", "تعمیر کاتر", "تعمیر ویبره", "تعمیر ویبراتور"
     )
 
+    private val cardBinToBank = mapOf(
+        "504172" to "قرض‌الحسنه رسالت",
+        "610433" to "ملت",
+        "991975" to "ملت",
+        "603799" to "ملی",
+        "585983" to "تجارت",
+        "627353" to "تجارت",
+        "603769" to "صادرات",
+        "589210" to "سپه",
+        "621986" to "بلوبانک / سامان",
+        "502229" to "پاسارگاد",
+        "622106" to "پارسیان",
+        "628023" to "مسکن",
+        "603770" to "کشاورزی",
+        "589463" to "رفاه",
+        "502806" to "شهر",
+        "636214" to "آینده",
+        "606373" to "مهر ایران",
+        "627412" to "اقتصاد نوین",
+        "639346" to "سینا",
+        "627488" to "کارآفرین",
+        "502938" to "دی",
+        "627760" to "پست بانک"
+    )
+
+    private fun bankFromCard(maskedCard: String?): String? {
+        if (maskedCard.isNullOrBlank()) return null
+        val prefix = maskedCard.filter { it.isDigit() }.take(6)
+        return if (prefix.length == 6) cardBinToBank[prefix] else null
+    }
+
     fun parseOffline(
         userNote: String,
         voiceTranscript: String,
         projects: List<ProjectEntity>,
         crews: List<CrewEntity>,
-        partners: List<PartnerEntity>
+        partners: List<PartnerEntity>,
+        ocrImageText: String = ""
     ): SmartReceiptDraft {
-        val combinedRaw = listOf(userNote.trim(), voiceTranscript.trim()).filter { it.isNotEmpty() }.joinToString(" ")
+        val userCombined = listOf(userNote.trim(), voiceTranscript.trim()).filter { it.isNotEmpty() }.joinToString(" ")
+        val ocrClean = ocrImageText.trim()
+        val combinedRaw = listOf(userCombined, ocrClean).filter { it.isNotEmpty() }.joinToString("\n")
         val text = MoneyUtils.toEnglishDigits(combinedRaw)
+        val ocrTextEn = MoneyUtils.toEnglishDigits(ocrClean)
         val warnings = mutableListOf<String>()
 
         if (combinedRaw.isBlank()) {
-            warnings.add("متنی وارد نشده است. برای استخراج هوشمند می‌توانید توضیح صوتی/متنی وارد کنید یا سرور AI را متصل نمایید.")
+            warnings.add("متن یا عدد قابل خواندنی یافت نشد. می‌توانید توضیح صوتی/متنی وارد کنید یا از Gemini آنلاین استفاده نمایید.")
             return SmartReceiptDraft(
                 amountRial = null,
                 dateJalali = JalaliCalendar.todayJalali(),
@@ -90,13 +125,31 @@ object SmartReceiptParser {
             )
         }
 
-        // 1. Extract amount (Toman/Rial/Million/Hezar)
-        val amountRial = extractAmountRial(text)
+        // 1. Extract cards (e.g. 5041-72xx-xxxx-5832 or 6104-33**-****-0850)
+        val cardMatches = Regex("""\b(\d{4}[-\s]\d{2}[xX*\d]{2}[-\s][xX*\d]{4}[-\s]\d{4})\b""")
+            .findAll(text)
+            .map { it.value.replace(" ", "-") }
+            .distinct()
+            .toList()
+        val sourceCard = cardMatches.getOrNull(0) ?: "نامشخص"
+        val destCard = cardMatches.getOrNull(1) ?: "نامشخص"
+
+        // 2. Extract IBAN (IR + 24 digits)
+        val ibanMatch = Regex("""\b(IR\d{22,24})\b""", RegexOption.IGNORE_CASE).find(text.replace(" ", ""))?.value?.uppercase() ?: "نامشخص"
+
+        // 3. Extract amount (first explicit Persian unit text, then comma-grouped Rial number from OCR)
+        val commaAmountRial = Regex("""\b(\d{1,3}(?:,\d{3}){2,4})\b""")
+            .findAll(ocrTextEn)
+            .mapNotNull { it.groupValues[1].replace(",", "").toLongOrNull() }
+            .firstOrNull { it >= 10_000L }
+        val amountRial = extractAmountRial(MoneyUtils.toEnglishDigits(userCombined)) ?: commaAmountRial
         if (amountRial == null) {
-            warnings.add("مبلغ دقیق در متن تشخیص داده نشد؛ لطفاً مبلغ را دستی وارد کنید (هرگز حدس زده نمی‌شود).")
+            warnings.add("مبلغ دقیق در متن یا تصویر تشخیص داده نشد؛ لطفاً مبلغ را دستی وارد کنید (هرگز حدس زده نمی‌شود).")
+        } else if (extractAmountRial(MoneyUtils.toEnglishDigits(userCombined)) == null && commaAmountRial != null) {
+            warnings.add("مبلغ از تصویر (به فرض ریال) استخراج شد؛ لطفاً ریال/تومان بودن آن را بررسی و تأیید کنید.")
         }
 
-        // 2. Extract Jalali date (140x/xx/xx or 139x/xx/xx)
+        // 4. Extract Jalali date (140x/xx/xx or 139x/xx/xx)
         val dateRegex = Regex("""(1[34]\d{2})[/\-](\d{1,2})[/\-](\d{1,2})""")
         val dateMatch = dateRegex.find(text)
         val dateJalali = if (dateMatch != null) {
@@ -105,33 +158,70 @@ object SmartReceiptParser {
             val d = dateMatch.groupValues[3].padStart(2, '0')
             "$y/$m/$d"
         } else {
-            warnings.add("تاریخ در متن یافت نشد؛ تاریخ امروز جایگذاری شد.")
+            warnings.add("تاریخ در متن/تصویر یافت نشد؛ تاریخ امروز جایگذاری شد.")
             JalaliCalendar.todayJalali()
         }
 
-        // 3. Extract time (HH:MM)
-        val timeText = Regex("""\b([01]?\d|2[0-3]):([0-5]\d)\b""").find(text)?.value ?: ""
+        // 5. Extract time (HH:MM or HH:MM:SS)
+        val timeText = Regex("""\b([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?\b""").find(text)?.value ?: ""
 
-        // 4. Extract distinct receipt numbers
-        val tracking = Regex("""(?:پیگیری|کد پیگیری)\s*[:#\-]?\s*(\d{4,24})""").find(text)?.groupValues?.get(1) ?: "نامشخص"
-        val reference = Regex("""(?:ارجاع|شماره ارجاع|مرجع)\s*[:#\-]?\s*(\d{4,24})""").find(text)?.groupValues?.get(1) ?: "نامشخص"
-        val txNumber = Regex("""(?:تراکنش|شماره تراکنش)\s*[:#\-]?\s*(\d{4,24})""").find(text)?.groupValues?.get(1) ?: "نامشخص"
+        // 6. Extract distinct receipt numbers (labeled first, then smart OCR token classification)
+        var tracking = Regex("""(?:پیگیری|کد پیگیری)\s*[:#\-]?\s*(\d{4,24})""").find(text)?.groupValues?.get(1) ?: "نامشخص"
+        var reference = Regex("""(?:ارجاع|شماره ارجاع|مرجع)\s*[:#\-]?\s*(\d{4,24})""").find(text)?.groupValues?.get(1) ?: "نامشخص"
+        var txNumber = Regex("""(?:تراکنش|شماره تراکنش)\s*[:#\-]?\s*([A-Za-z0-9]{6,32})""").find(text)?.groupValues?.get(1) ?: "نامشخص"
         val depositNumber = Regex("""(?:سپرده|شماره سپرده)\s*[:#\-]?\s*(\d{4,24})""").find(text)?.groupValues?.get(1) ?: "نامشخص"
 
-        // 5. Bank names
-        val matchedBanks = bankNames.filter { text.contains(it) }
-        val sourceBank = matchedBanks.firstOrNull() ?: "نامشخص"
-        val destBank = matchedBanks.getOrNull(1) ?: "نامشخص"
+        if (ocrTextEn.isNotBlank()) {
+            val tokens = Regex("""\b[A-Za-z0-9]{5,24}\b""").findAll(ocrTextEn).map { it.value }.distinct().toList()
+            val cardDigitFragments = cardMatches.flatMap { it.split("-", " ") }.toSet()
+            val amountStr = commaAmountRial?.toString() ?: ""
 
-        // 6. Classify mode & account code using CivilLedger invariants
+            if (txNumber == "نامشخص") {
+                // Resalat/Iranian alphanumeric transaction IDs contain both digits and letters (excluding cards like 72xx)
+                txNumber = tokens.firstOrNull { tok ->
+                    tok.length in 8..24 &&
+                        tok.any { it.isDigit() } &&
+                        tok.any { it.isLetter() } &&
+                        !tok.contains("xx", ignoreCase = true) &&
+                        !tok.startsWith("IR", ignoreCase = true)
+                } ?: "نامشخص"
+            }
+            if (reference == "نامشخص") {
+                // 11-16 digit pure numeric RRN/reference number
+                reference = tokens.firstOrNull { tok ->
+                    tok.length in 10..16 && tok.all { it.isDigit() } && tok != amountStr && tok != txNumber
+                } ?: "نامشخص"
+            }
+            if (tracking == "نامشخص") {
+                // 5-7 digit pure numeric tracking code (excluding year/time/amount/card fragments)
+                tracking = tokens.firstOrNull { tok ->
+                    tok.length in 5..7 &&
+                        tok.all { it.isDigit() } &&
+                        tok !in cardDigitFragments &&
+                        tok != amountStr &&
+                        tok != reference &&
+                        tok != txNumber &&
+                        !tok.startsWith("140") &&
+                        !tok.startsWith("139")
+                } ?: "نامشخص"
+            }
+        }
+
+        // 7. Bank names (text match first, then card BIN detection)
+        val matchedBanks = bankNames.filter { text.contains(it) }
+        val sourceBank = matchedBanks.firstOrNull() ?: bankFromCard(sourceCard.takeUnless { it == "نامشخص" }) ?: "نامشخص"
+        val destBank = matchedBanks.getOrNull(1) ?: bankFromCard(destCard.takeUnless { it == "نامشخص" }) ?: "نامشخص"
+
+        // 8. Classify mode & account code using CivilLedger invariants
         val isCapitalTool = capitalToolKeywords.any { text.contains(it) }
         val isRepair = repairKeywords.any { text.contains(it) }
         val isStatement = text.contains("صورت‌وضعیت") || text.contains("صورت وضعیت")
-        val isTransfer = text.contains("انتقال") || text.contains("کارت به کارت") && text.contains("بین حساب")
+        val isTransfer = text.contains("انتقال") || (text.contains("کارت به کارت") && text.contains("بین حساب"))
         val isIncome = text.contains("دریافت") || text.contains("واریز کارفرما") || text.contains("علی‌الحساب کارفرما")
 
         val mode = when {
             isStatement -> "STATEMENT"
+            isTransfer && destCard != "نامشخص" -> "EXPENSE" // default safe until user chooses transfer banks
             isTransfer -> "TRANSFER"
             isCapitalTool && !isRepair -> "CAPITAL_TOOL"
             isIncome -> "INCOME"
@@ -154,7 +244,7 @@ object SmartReceiptParser {
             else -> AccountCodes.EXP_MISC
         }
 
-        // 7. Match project, crew, partner by name substring
+        // 9. Match project, crew, partner by name substring
         val matchedProject = projects.firstOrNull { p ->
             text.contains(p.name) || text.contains(p.code) ||
                 p.name.split(" ").any { word -> word.length >= 4 && text.contains(word) }
@@ -167,11 +257,17 @@ object SmartReceiptParser {
             text.contains(p.name)
         }
 
-        warnings.add("تحلیل آفلاین انجام شد؛ لطفاً پیش از ثبت قطعی تمام فیلدها را بررسی و تأیید کنید.")
+        warnings.add(
+            if (ocrClean.isNotBlank()) "تحلیل آفلاین با OCR روی گوشی انجام شد (برای خواندن توضیحات فارسی، Gemini آنلاین دقیق‌تر است). لطفاً همه فیلدها را بررسی کنید."
+            else "تحلیل آفلاین انجام شد؛ لطفاً پیش از ثبت قطعی تمام فیلدها را بررسی و تأیید کنید."
+        )
 
         return SmartReceiptDraft(
             sourceBankName = sourceBank,
             destBankName = destBank,
+            sourceCardNumber = sourceCard,
+            destCardNumber = destCard,
+            iban = ibanMatch,
             trackingNumber = tracking,
             referenceNumber = reference,
             transactionNumber = txNumber,
@@ -184,7 +280,9 @@ object SmartReceiptParser {
             suggestedProjectId = matchedProject?.id,
             suggestedCrewId = matchedCrew?.id,
             suggestedPartnerId = matchedPartner?.id,
-            overallNote = combinedRaw.take(160),
+            overallNote = userCombined.ifBlank {
+                if (ocrClean.isNotBlank()) "استخراج‌شده از تصویر رسید (آفلاین)" else ""
+            }.take(160),
             warnings = warnings,
             source = "OFFLINE"
         )

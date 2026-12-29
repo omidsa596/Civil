@@ -157,7 +157,14 @@ class MainActivity : ComponentActivity() {
             val prefs = remember { getSharedPreferences("civilledger_prefs", Context.MODE_PRIVATE) }
             var darkMode by remember { mutableStateOf(prefs.getBoolean("dark_mode", false)) }
             var showToman by remember { mutableStateOf(prefs.getBoolean("show_toman", true)) }
-            var serverUrl by remember { mutableStateOf(prefs.getString("ai_server_url", "") ?: "") }
+            val rawSavedUrl = prefs.getString("ai_server_url", "") ?: ""
+            val initialServerUrl = if (AiReceiptClient.hasDirectKey() || !(rawSavedUrl.startsWith("https://") || rawSavedUrl.startsWith("http://"))) {
+                prefs.edit().remove("ai_server_url").apply()
+                ""
+            } else {
+                rawSavedUrl
+            }
+            var serverUrl by remember { mutableStateOf(initialServerUrl) }
             var pinHash by remember { mutableStateOf(prefs.getString("pin_hash", "") ?: "") }
             var unlocked by remember { mutableStateOf(pinHash.isEmpty()) }
 
@@ -1875,7 +1882,7 @@ private fun SettingsAboutTab(
                     )
                     Text("CivilLedger AI", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        "نسخه ۱.۳.۱ · حسابداری دوطرفه و رسیدخوان هوشمند پیمانکاری",
+                        "نسخه ۱.۴.۰ · حسابداری دوطرفه و رسیدخوان هوشمند پیمانکاری",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1920,11 +1927,11 @@ private fun SettingsAboutTab(
                     Text(
                         when {
                             AiReceiptClient.hasDirectKey() ->
-                                "هوش مصنوعی Gemini به‌صورت مستقیم روی این نسخه فعال است و بدون هیچ تنظیمی کار می‌کند."
+                                "✓ کلید مستقیم Gemini داخل این بیلد فعال است و بدون هیچ تنظیمی کار می‌کند."
                             serverUrl.isNotBlank() ->
                                 "متصل به سرور هوش مصنوعی سفارشی شما."
                             else ->
-                                "کلید GEMINI_API_KEY در زمان ساخت APK روی گیت‌هاب تنظیم نشده است. آن را در Settings → Secrets مخزن گیت‌هاب با نام GEMINI_API_KEY اضافه کنید و یک بیلد جدید بگیرید."
+                                "✗ کلید GEMINI_API_KEY در این بیلد وجود ندارد. آن را با نام دقیق GEMINI_API_KEY در GitHub Secrets ذخیره کنید و بیلد جدید بگیرید. (فعلاً OCR آفلاین روی گوشی فعال است.)"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

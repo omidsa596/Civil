@@ -1,4 +1,6 @@
 -keepattributes *Annotation*
 -keepclassmembers class com.omidsa596.civilledger.data.local.** { *; }
 -keepclassmembers class com.omidsa596.civilledger.domain.** { *; }
+-keep class com.google.mlkit.** { *; }
+-dontwarn com.google.mlkit.**
 -dontwarn okhttp3.**
