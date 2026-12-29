@@ -96,7 +96,7 @@ jobs:
             echo "tag_name=${RAW_TAG}" >> "$GITHUB_OUTPUT"
           else
             echo "is_tag=false" >> "$GITHUB_OUTPUT"
-            echo "version_name=1.5.0-run.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+            echo "version_name=1.6.0-run.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
             echo "tag_name=" >> "$GITHUB_OUTPUT"
           fi
 
@@ -127,6 +127,22 @@ jobs:
           else
             echo "::warning::Neither GEMINI_API_KEY nor New_repository_secret is set in GitHub Secrets. Add GEMINI_API_KEY under Settings > Secrets and variables > Actions."
           fi
+
+      - name: Download Persian & English offline OCR models (Tesseract)
+        shell: bash
+        run: |
+          mkdir -p app/src/main/assets/tessdata
+          if [ ! -s app/src/main/assets/tessdata/fas.traineddata ]; then
+            curl -fSL --retry 3 --retry-delay 2 \
+              -o app/src/main/assets/tessdata/fas.traineddata \
+              https://github.com/tesseract-ocr/tessdata_best/raw/main/fas.traineddata
+          fi
+          if [ ! -s app/src/main/assets/tessdata/eng.traineddata ]; then
+            curl -fSL --retry 3 --retry-delay 2 \
+              -o app/src/main/assets/tessdata/eng.traineddata \
+              https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata
+          fi
+          ls -lh app/src/main/assets/tessdata/
 
       - name: Run Android unit tests
         run: $GRADLE_CMD testDebugUnitTest --stacktrace

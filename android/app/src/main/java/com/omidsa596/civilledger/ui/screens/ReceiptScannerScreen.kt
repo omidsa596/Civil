@@ -289,7 +289,8 @@ fun ReceiptScannerScreen(
                         crews = crews,
                         partners = partners,
                         ocrImageText = ocrText,
-                        ocrError = ocrErr
+                        ocrError = ocrErr,
+                        ocrEngineLabel = ocr?.engineLabel.orEmpty()
                     )
                 }
 
@@ -816,7 +817,12 @@ fun ReceiptScannerScreen(
                             ) {
                                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(
-                                        if (draft.rawOcrText.isNotBlank()) "متن خام خوانده‌شده توسط OCR آفلاین:" else "پیام تشخیصی OCR آفلاین:",
+                                        if (draft.rawOcrText.isNotBlank()) {
+                                            val eng = draft.ocrEngineLabel.ifBlank { "OCR آفلاین" }
+                                            "متن خام خوانده‌شده ($eng):"
+                                        } else {
+                                            "پیام تشخیصی OCR آفلاین:"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold
                                     )

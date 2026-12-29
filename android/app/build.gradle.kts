@@ -37,8 +37,12 @@ android {
         applicationId = "com.omidsa596.civilledger"
         minSdk = 29 // Android 10 minimum (mandatory requirement)
         targetSdk = 35
-        versionCode = 8
-        versionName = System.getenv("CIVILLEDGER_VERSION_NAME") ?: "1.5.0"
+        versionCode = 9
+        versionName = System.getenv("CIVILLEDGER_VERSION_NAME") ?: "1.6.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
 
         // Injected securely at build time (e.g., from GitHub Actions Secrets). Never hardcoded in source control.
         buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")
@@ -95,6 +99,10 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        noCompress += listOf("traineddata")
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -126,7 +134,10 @@ dependencies {
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // On-device offline OCR (bundled Latin model from Google Maven — reads receipt digits, cards, dates, tracking/RRN IDs offline)
+    // On-device offline Persian + English OCR (Tesseract4Android with fas.traineddata + eng.traineddata)
+    implementation("cz.adaptech.tesseract4android:tesseract4android:4.9.0")
+
+    // On-device offline Latin fallback/helper OCR (bundled Google ML Kit for ASCII card/IBAN/tx tokens)
     implementation("com.google.mlkit:text-recognition:16.0.1")
 
     // Security (EncryptedSharedPreferences for masked metadata / app lock hash)
